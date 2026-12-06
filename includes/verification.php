@@ -1,0 +1,84 @@
+
+<?php
+
+
+require_once __DIR__ . '/mailer.php';
+
+const VERIFY_CODE_TTL = 600;
+const VERIFY_RESEND_COOLDOWN = 60;
+const VERIFY_MAX_ATTEMPTS = 5;
+
+/**
+ * Generates a 6-digit code, saves its hash, and emails it.
+ */
+function send_verification_code(PDO $pdo, array $user): bool
+{
+    $code = str_pad((string) random_int(0, 999999), 6, '0', STR_PAD_LEFT);
+    $now = time();
+
+    $pdo->prepare(
+        'UPDATE users SET
+            verify_code_hash = ?,
+            verify_expires_at = ?,
+            verify_sent_at = ?,
+            verify_attempts = 0
+         WHERE id = ?'
+    )->execute([
+        password_hash($code, PASSWORD_DEFAULT),
+        $now + VERIFY_CODE_TTL,
+        $now,
+        (int) $user['id']
+    ]);
+
+    return sendVerificationEmail(
+        (string) $user['email'],
+        (string) $user['full_name'],
+        $code
+    );
+}
+
+/**
+ * Returns: ok, wrong, expired, or locked.
+ */
+function check_verification_code(PDO $pdo, int $userId, string $code): string
+{
+    $stmt = $pdo->prepare(
+        'SELECT verify_code_hash, verify_expires_at, verify_attempts
+         FROM users WHERE id = ? LIMIT 1'
+    );
+    $stmt->execute([$userId]);
+    $row = $stmt->fetch();
+
+    if (!$row || empty($row['verify_code_hash'])) {
+        return 'expired';
+    }
+
+    if ((int) $row['verify_attempts'] >= VERIFY_MAX_ATTEMPTS) {
+        return 'locked';
+    }
+
+    if (time() > (int) $row['verify_expires_at']) {
+        return 'expired';
+    }
+
+    if (!password_verify($code, (string) $row['verify_code_hash'])) {
+        $pdo->prepare(
+            'UPDATE users SET verify_attempts = verify_attempts + 1 WHERE id = ?'
+        )->execute([$userId]);
+
+        return 'wrong';
+    }
+
+    // Activate the account only after successful email verification.
+    $pdo->prepare(
+        "UPDATE users SET
+            email_verified = 1,
+            account_status = 'active',
+            verify_code_hash = NULL,
+            verify_expires_at = NULL,
+            verify_attempts = 0
+         WHERE id = ?"
+    )->execute([$userId]);
+
+    return 'ok';
+}

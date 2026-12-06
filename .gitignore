@@ -10,3 +10,7 @@ database/*.sqlite-wal
 # Editor files
 .vscode/
 .idea/
+
+
+/config/mail.local.php
+
