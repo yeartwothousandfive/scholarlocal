@@ -50,7 +50,7 @@ function ensure_sqlite_migrations(PDO $pdo): void
 }
 
 /**
- * Returns a singleton PDO database connection supporting MySQL and SQLite.
+ * Returns a singleton PDO database connection supporting MySQL/TiDB and SQLite.
  */
 function get_db(): PDO
 {
@@ -95,6 +95,24 @@ function get_db(): PDO
         DB_NAME,
         DB_CHARSET
     );
+
+    $envSsl = strtolower((string) getenv('SCHOLARLOCAL_DB_SSL'));
+    if (
+        str_contains((string) DB_HOST, 'tidbcloud.com')
+        || (string) DB_PORT === '4000'
+        || in_array($envSsl, ['1', 'true', 'yes', 'on'], true)
+    ) {
+        if (defined('PDO::MYSQL_ATTR_SSL_CA')) {
+            $caPath = (string) (getenv('SCHOLARLOCAL_DB_SSL_CA') ?: '/etc/ssl/certs/ca-certificates.crt');
+            if (is_file($caPath)) {
+                $options[PDO::MYSQL_ATTR_SSL_CA] = $caPath;
+            }
+        }
+        if (defined('PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT')) {
+            $options[PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT] = true;
+        }
+    }
+
     $pdo = new PDO($dsn, DB_USER, DB_PASS, $options);
     return $pdo;
 }
