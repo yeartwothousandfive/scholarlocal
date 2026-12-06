@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS `studies` (
   `abstract` TEXT NOT NULL,
   `keywords` VARCHAR(500) NOT NULL DEFAULT '',
   `extracted_text` MEDIUMTEXT NULL,
+  `extraction_method` ENUM('digital','ocr','manual','none') NOT NULL DEFAULT 'manual',
   `pdf_filename` VARCHAR(255) NULL,
   `file_status` ENUM('available','metadata-only') NOT NULL DEFAULT 'available',
   `review_status` ENUM('approved','pending','revision') NOT NULL DEFAULT 'approved',
@@ -92,6 +93,33 @@ CREATE TABLE IF NOT EXISTS `system_settings` (
   `description` VARCHAR(255) NOT NULL DEFAULT '',
   `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (`setting_key`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Precomputed per-document TF vectors for <1.5s search latency
+CREATE TABLE IF NOT EXISTS `study_vectors` (
+  `study_id` INT UNSIGNED NOT NULL,
+  `token_count` INT UNSIGNED NOT NULL DEFAULT 0,
+  `tf_json` LONGTEXT NOT NULL,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`study_id`),
+  CONSTRAINT `fk_vec_study` FOREIGN KEY (`study_id`) REFERENCES `studies` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Global corpus IDF table (updated incrementally + batch recalculated)
+CREATE TABLE IF NOT EXISTS `corpus_idf` (
+  `token` VARCHAR(128) NOT NULL,
+  `df` INT UNSIGNED NOT NULL DEFAULT 0,
+  `idf` DOUBLE NOT NULL DEFAULT 1.0,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`token`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Per-session/IP sliding-window rate limiter
+CREATE TABLE IF NOT EXISTS `rate_limits` (
+  `bucket_key` VARCHAR(128) NOT NULL,
+  `hits` INT UNSIGNED NOT NULL DEFAULT 0,
+  `window_start` INT UNSIGNED NOT NULL,
+  PRIMARY KEY (`bucket_key`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- Seed accounts (SEED: prefix is automatically hashed with PHP PASSWORD_BCRYPT on first login)

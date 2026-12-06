@@ -3,15 +3,19 @@ declare(strict_types=1);
 
 /**
  * RBAC-protected inline PDF streamer for the study.php protected PDF.js viewer.
- * Requires any active authenticated PUP ITECH session (student, faculty, or admin).
+ * Requires any active authenticated PUP ITECH session (student, faculty, or admin)
+ * and enforces strict per-authenticated-session rate-limiting.
  */
 require_once dirname(__DIR__) . '/includes/auth.php';
+require_once dirname(__DIR__) . '/includes/rate_limit.php';
 
 $user = current_user();
 if (!$user) {
     http_response_code(401);
     exit('Authentication required to view repository PDFs.');
 }
+
+enforce_rate_limit('view_pdf', 40, 60, $user, false);
 
 $studyId = (int) ($_GET['study_id'] ?? 0);
 if ($studyId <= 0) {
@@ -53,6 +57,7 @@ header('Content-Disposition: inline; filename="' . $cleanHeaderName . '"');
 header('Content-Length: ' . (string) filesize($filePath));
 header('Cache-Control: private, no-store, max-age=0');
 header('X-Content-Type-Options: nosniff');
+header('X-Robots-Tag: noindex, nofollow');
 
 readfile($filePath);
 exit;

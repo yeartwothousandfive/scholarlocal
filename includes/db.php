@@ -4,6 +4,52 @@ declare(strict_types=1);
 require_once dirname(__DIR__) . '/config/config.php';
 
 /**
+ * Ensures incremental schema additions exist on existing SQLite databases.
+ */
+function ensure_sqlite_migrations(PDO $pdo): void
+{
+    try {
+        $cols = $pdo->query("PRAGMA table_info('studies')")->fetchAll();
+        $hasMethod = false;
+        foreach ($cols as $col) {
+            if (($col['name'] ?? '') === 'extraction_method') {
+                $hasMethod = true;
+                break;
+            }
+        }
+        if (!$hasMethod) {
+            $pdo->exec("ALTER TABLE studies ADD COLUMN extraction_method TEXT NOT NULL DEFAULT 'manual'");
+        }
+
+        $pdo->exec(
+            'CREATE TABLE IF NOT EXISTS study_vectors (
+                study_id INTEGER PRIMARY KEY REFERENCES studies(id) ON DELETE CASCADE,
+                token_count INTEGER NOT NULL DEFAULT 0,
+                tf_json TEXT NOT NULL DEFAULT \'{}\',
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )'
+        );
+        $pdo->exec(
+            'CREATE TABLE IF NOT EXISTS corpus_idf (
+                token TEXT PRIMARY KEY,
+                df INTEGER NOT NULL DEFAULT 0,
+                idf REAL NOT NULL DEFAULT 1.0,
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )'
+        );
+        $pdo->exec(
+            'CREATE TABLE IF NOT EXISTS rate_limits (
+                bucket_key TEXT PRIMARY KEY,
+                hits INTEGER NOT NULL DEFAULT 0,
+                window_start INTEGER NOT NULL
+            )'
+        );
+    } catch (Throwable $ex) {
+        // Non-fatal migration check
+    }
+}
+
+/**
  * Returns a singleton PDO database connection supporting MySQL and SQLite.
  */
 function get_db(): PDO
@@ -36,6 +82,8 @@ function get_db(): PDO
                     $pdo->exec($sql);
                 }
             }
+        } else {
+            ensure_sqlite_migrations($pdo);
         }
         return $pdo;
     }

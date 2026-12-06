@@ -42,7 +42,7 @@ if (!empty($_GET['programs']) && is_array($_GET['programs'])) {
 }
 $selectedPrograms = array_values(array_unique(array_filter($selectedPrograms)));
 
-$allStudies = $pdo->query("SELECT * FROM studies WHERE review_status = 'approved' ORDER BY year DESC, id DESC")->fetchAll();
+$allStudies = $pdo->query("SELECT id, slug, title, authors, year, department, program, abstract, keywords, file_status, review_status, view_count FROM studies WHERE review_status = 'approved' ORDER BY year DESC, id DESC")->fetchAll();
 
 // Build dynamic year filter list from DB (2022+ individually, plus 2021 & earlier)
 $yearOptions = [];
@@ -88,7 +88,8 @@ $filtered = array_values(array_filter($allStudies, static function (array $s) us
 // Apply TF-IDF + Cosine Similarity ranking using global corpus IDF
 $scoreById = [];
 if ($query !== '') {
-    $ranked = tfidf_rank_studies($filtered, $query, $allStudies);
+    $candidateIds = array_map(static fn(array $s): int => (int) $s['id'], $filtered);
+    $ranked = tfidf_rank_studies_indexed($pdo, $query, $candidateIds);
     $byId = [];
     foreach ($filtered as $s) {
         $byId[(string) $s['id']] = $s;

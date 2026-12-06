@@ -24,6 +24,7 @@ if (isset($_GET['notice'])) {
         'study_updated'    => ['Research study updated and re-indexed.', 'info'],
         'status_updated'   => ['Study review status updated.', 'info'],
         'deleted'          => ['Research study and attached file removed.', 'info'],
+        'idf_recalculated' => ['Global corpus TF-IDF vectors and IDF statistics recalculated.', 'info'],
         'user_updated'     => ['User account status updated.', 'info'],
         'settings_updated' => ['System setting updated.', 'info'],
         'invalid'          => ['Please complete all required fields.', 'error'],
@@ -278,11 +279,19 @@ $sectionTitles = [
                         <a class="outline-button" href="<?= e(url('admin/index.php?section=repository')) ?>">Cancel edit</a>
                     <?php endif; ?>
                 </div>
-                <form class="admin-form-grid" method="post" action="<?= e(url('api/study-save.php')) ?>" enctype="multipart/form-data">
+                <form class="admin-form-grid" id="adminStudyForm" method="post" action="<?= e(url('api/study-save.php')) ?>" enctype="multipart/form-data" data-extract-url="<?= e(url('api/extract-pdf.php')) ?>">
                     <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
                     <?php if ($editStudy): ?>
                         <input type="hidden" name="study_id" value="<?= (int) $editStudy['id'] ?>">
                     <?php endif; ?>
+                    <div class="full pdf-auto-extract-box">
+                        <label for="pdfAutoExtractInput">
+                            <strong>Full-Text PDF (Auto-Extract Metadata &amp; Tesseract OCR)</strong>
+                            <small><?= $editStudy && !empty($editStudy['pdf_filename']) ? 'Leave empty to keep ' . e($editStudy['pdf_filename']) . ' — or upload a replacement PDF (max 20 MB)' : 'Upload a digital or scanned PDF (max 20 MB) to automatically run OCR and fill Title, Authors, Program, Year, Keywords, and Abstract. Manual entry serves as fallback.' ?></small>
+                        </label>
+                        <input id="pdfAutoExtractInput" name="pdf_file" type="file" accept="application/pdf">
+                        <div class="pdf-extract-status" id="pdfExtractStatus" hidden role="status"></div>
+                    </div>
                     <label class="full">
                         Study Title
                         <input name="title" type="text" required value="<?= e($editStudy['title'] ?? '') ?>" placeholder="Full approved capstone or thesis title">
@@ -320,10 +329,6 @@ $sectionTitles = [
                         Abstract
                         <textarea name="abstract" required placeholder="Enter the study abstract for TF-IDF indexing and preview..."><?= e($editStudy['abstract'] ?? '') ?></textarea>
                     </label>
-                    <label class="full">
-                        Full-Text PDF (<?= $editStudy && !empty($editStudy['pdf_filename']) ? 'leave empty to keep ' . e($editStudy['pdf_filename']) : 'optional, max 20 MB — text is automatically extracted for search' ?>)
-                        <input name="pdf_file" type="file" accept="application/pdf">
-                    </label>
                     <div class="full">
                         <button class="save-settings" type="submit"><?= $editStudy ? 'Save Changes & Re-Index' : 'Publish & Index Study' ?></button>
                     </div>
@@ -336,6 +341,11 @@ $sectionTitles = [
                         <p class="eyebrow maroon">PUBLISHED COLLECTION</p>
                         <h2>Repository records (<?= count($studies) ?>)</h2>
                     </div>
+                    <form method="post" action="<?= e(url('api/study-action.php')) ?>">
+                        <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
+                        <input type="hidden" name="action" value="recalculate_idf">
+                        <button class="outline-button" type="submit">Recalculate Global IDF</button>
+                    </form>
                 </div>
                 <div class="admin-table-wrap">
                     <table>
@@ -360,7 +370,7 @@ $sectionTitles = [
                                     <td><?= e($s['program']) ?></td>
                                     <td><?= (int) $s['year'] ?></td>
                                     <td><span class="status <?= e($s['review_status']) ?>"><?= e($s['review_status']) ?></span></td>
-                                    <td><span class="status <?= e($s['file_status']) ?>"><?= e($s['file_status']) ?></span></td>
+                                    <td><span class="status <?= e($s['file_status']) ?>"><?= e($s['file_status']) ?></span><?php if (!empty($s['extraction_method']) && $s['file_status'] === 'available'): ?> <small><?= e(strtoupper((string) $s['extraction_method'])) ?></small><?php endif; ?></td>
                                     <td><?= (int) $s['view_count'] ?></td>
                                     <td>
                                         <div class="request-actions">
