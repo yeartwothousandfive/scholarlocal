@@ -1,0 +1,8 @@
+.git
+.gitignore
+database/*.sqlite
+database/*.sqlite-*
+algo/__pycache__
+*.pyc
+.DS_Store
+Thumbs.db

@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 require_once dirname(__DIR__) . '/includes/auth.php';
+require_once dirname(__DIR__) . '/includes/rate_limit.php';
 
 $user = current_user();
 if ($user && is_admin($user)) {
@@ -14,6 +15,7 @@ $message = '';
 $submittedEmail = '';
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    enforce_rate_limit('admin_login', 15, 300, null, false);
     if (!verify_csrf($_POST['csrf_token'] ?? '')) {
         $message = 'Session expired. Please refresh and try again.';
     } else {

@@ -181,11 +181,17 @@ require __DIR__ . '/includes/header.php';
                     </form>
                 <?php endif; ?>
 
+                <?php
+                $watermarkText = $user
+                    ? ($user['full_name'] . ' · ' . $user['student_id'] . ' · ' . $user['email'] . ' · ' . date('Y-m-d H:i') . ' · PUP ITECH')
+                    : '';
+                ?>
                 <div
                     class="pdf-viewer"
                     id="protectedPdfViewer"
                     data-pdf-url="<?= $canViewRealPdf ? e(url('api/view-pdf.php?study_id=' . (int) $study['id'])) : '' ?>"
                     data-has-file="<?= $hasFile ? '1' : '0' ?>"
+                    data-watermark="<?= ($user && $watermarkEnabled) ? e($watermarkText) : '' ?>"
                 >
                     <div class="viewer-toolbar">
                         <span><?= e($study['pdf_filename'] ?: ($study['slug'] . ' (metadata only)')) ?></span>
@@ -202,10 +208,15 @@ require __DIR__ . '/includes/header.php';
 
                     <div class="pdf-canvas">
                         <?php if ($user && $watermarkEnabled): ?>
-                            <div class="pdf-watermark-overlay" aria-hidden="true">
-                                <span><?= e($user['student_id']) ?> &middot; <?= e($user['email']) ?> &middot; PUP ITECH</span>
+                            <div class="pdf-watermark-overlay pdf-watermark-tiled" aria-hidden="true">
+                                <?php for ($wi = 0; $wi < 6; $wi++): ?>
+                                    <span><?= e($watermarkText) ?></span>
+                                <?php endfor; ?>
                             </div>
                         <?php endif; ?>
+                        <div class="pdf-privacy-veil" id="pdfPrivacyVeil" hidden aria-hidden="true">
+                            <span>Protected Academic View — Focus window to resume reading</span>
+                        </div>
 
                         <?php if ($canViewRealPdf): ?>
                             <canvas id="pdfRenderCanvas" class="pdf-render-canvas" hidden></canvas>

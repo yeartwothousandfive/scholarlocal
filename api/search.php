@@ -3,15 +3,19 @@ declare(strict_types=1);
 
 require_once dirname(__DIR__) . '/includes/auth.php';
 require_once dirname(__DIR__) . '/includes/tfidf.php';
+require_once dirname(__DIR__) . '/includes/rate_limit.php';
 
 header('Content-Type: application/json; charset=utf-8');
 
+$tStart = microtime(true);
 $user = current_user();
 if (!$user && !is_setting_enabled('public_repository_access', true)) {
     http_response_code(401);
     echo json_encode(['ok' => false, 'error' => 'Authentication required.', 'results' => []]);
     exit;
 }
+
+enforce_rate_limit('api_search', 60, 60, $user, true);
 
 $query = trim((string) ($_GET['q'] ?? ''));
 if (mb_strlen($query) < 2) {
@@ -24,19 +28,26 @@ $programFilter = trim((string) ($_GET['program'] ?? ''));
 $yearFilter = (int) ($_GET['year'] ?? 0);
 
 $pdo = get_db();
-$allStudies = $pdo->query("SELECT id, slug, title, authors, year, program, abstract, keywords, extracted_text, file_status, view_count FROM studies WHERE review_status = 'approved'")->fetchAll();
+$sql = "SELECT id, slug, title, authors, year, program, file_status, view_count FROM studies WHERE review_status = 'approved'";
+$params = [];
+if ($programFilter !== '') {
+    $sql .= ' AND program = ?';
+    $params[] = $programFilter;
+}
+if ($yearFilter > 0) {
+    $sql .= ' AND year = ?';
+    $params[] = $yearFilter;
+}
 
-$candidates = array_values(array_filter($allStudies, static function (array $s) use ($programFilter, $yearFilter): bool {
-    if ($programFilter !== '' && $s['program'] !== $programFilter) {
-        return false;
-    }
-    if ($yearFilter > 0 && (int) $s['year'] !== $yearFilter) {
-        return false;
-    }
-    return true;
-}));
+$stmt = $pdo->prepare($sql);
+$stmt->execute($params);
+$candidates = $stmt->fetchAll();
 
-$ranked = tfidf_rank_studies($candidates, $query, $allStudies);
+$candidateIds = ($programFilter !== '' || $yearFilter > 0)
+    ? array_map(static fn(array $s): int => (int) $s['id'], $candidates)
+    : null;
+
+$ranked = tfidf_rank_studies_indexed($pdo, $query, $candidateIds);
 
 $byId = [];
 foreach ($candidates as $s) {
@@ -65,8 +76,9 @@ foreach ($ranked as $match) {
 }
 
 echo json_encode([
-    'ok'      => true,
-    'query'   => $query,
-    'count'   => count($enriched),
-    'results' => $enriched,
+    'ok'         => true,
+    'query'      => $query,
+    'count'      => count($enriched),
+    'latency_ms' => round((microtime(true) - $tStart) * 1000, 2),
+    'results'    => $enriched,
 ]);

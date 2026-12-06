@@ -1,7 +1,8 @@
 /**
  * ScholarLocal Frontend Interactions
- * Handles real PDF.js rendering + fallback preview, filter auto-submit,
- * admin confirmation prompts, and anti-scraping deterrents.
+ * Handles automatic PDF/OCR metadata extraction in Admin, real PDF.js rendering
+ * with canvas-baked dynamic watermarking, filter auto-submit, admin confirmations,
+ * and anti-scraping / anti-screenshotting deterrents.
  */
 document.addEventListener('DOMContentLoaded', () => {
   // 1. Auto-submit filter checkboxes and sort dropdown on browse.php
@@ -22,10 +23,86 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   });
 
-  // 3. Protected PDF Viewer (real PDF.js rendering when authenticated, graceful fallback otherwise)
+  // 3. Admin Automatic PDF Text/OCR & Metadata Extraction
+  const studyForm = document.getElementById('adminStudyForm');
+  const pdfAutoInput = document.getElementById('pdfAutoExtractInput');
+  const pdfExtractStatus = document.getElementById('pdfExtractStatus');
+
+  if (studyForm && pdfAutoInput && pdfExtractStatus) {
+    const extractUrl = studyForm.getAttribute('data-extract-url') || '';
+    const csrfInput = studyForm.querySelector('input[name="csrf_token"]');
+
+    pdfAutoInput.addEventListener('change', async () => {
+      const file = pdfAutoInput.files && pdfAutoInput.files[0];
+      if (!file || !extractUrl) return;
+
+      if (file.size > 20 * 1024 * 1024) {
+        pdfExtractStatus.hidden = false;
+        pdfExtractStatus.className = 'pdf-extract-status error';
+        pdfExtractStatus.textContent = 'Selected PDF exceeds the 20 MB maximum file size.';
+        return;
+      }
+
+      pdfExtractStatus.hidden = false;
+      pdfExtractStatus.className = 'pdf-extract-status loading';
+      pdfExtractStatus.textContent = 'Extracting PDF text and metadata (running automatic Tesseract OCR if scanned)...';
+
+      const formData = new FormData();
+      formData.append('pdf_file', file);
+      if (csrfInput) {
+        formData.append('csrf_token', csrfInput.value);
+      }
+
+      try {
+        const res = await fetch(extractUrl, {
+          method: 'POST',
+          body: formData,
+          credentials: 'same-origin',
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          throw new Error(data.error || 'Could not extract PDF metadata.');
+        }
+
+        const meta = data.metadata || {};
+        const setField = (selector, val) => {
+          const el = studyForm.querySelector(selector);
+          if (el && val !== null && val !== undefined && String(val).trim() !== '') {
+            el.value = String(val).trim();
+          }
+        };
+
+        setField('input[name="title"]', meta.title);
+        setField('input[name="authors"]', meta.authors);
+        setField('select[name="program"]', meta.program);
+        setField('input[name="year"]', meta.year);
+        setField('input[name="keywords"]', meta.keywords);
+        setField('textarea[name="abstract"]', meta.abstract);
+
+        const methodLabel = data.ocr_used
+          ? 'Tesseract OCR (scanned PDF)'
+          : (data.extraction_method === 'digital' ? 'Digital PDF text' : 'No text detected');
+        const missing = Array.isArray(meta.missing_fields) ? meta.missing_fields : [];
+
+        if (missing.length > 0) {
+          pdfExtractStatus.className = 'pdf-extract-status warning';
+          pdfExtractStatus.textContent = `Extracted ${data.char_count || 0} chars via ${methodLabel}. Review and complete missing fields manually: ${missing.join(', ')}.`;
+        } else {
+          pdfExtractStatus.className = 'pdf-extract-status success';
+          pdfExtractStatus.textContent = `Auto-populated all metadata (${data.char_count || 0} chars via ${methodLabel}). Please validate before publishing.`;
+        }
+      } catch (err) {
+        pdfExtractStatus.className = 'pdf-extract-status error';
+        pdfExtractStatus.textContent = `${err.message || 'Automatic extraction failed.'} Please enter metadata manually as fallback.`;
+      }
+    });
+  }
+
+  // 4. Protected PDF Viewer (real PDF.js rendering + canvas-baked watermark + anti-scraping)
   const pdfViewer = document.getElementById('protectedPdfViewer');
   const pdfCanvas = document.getElementById('pdfRenderCanvas');
   const pdfPage = document.getElementById('pdfPagePreview');
+  const pdfPrivacyVeil = document.getElementById('pdfPrivacyVeil');
   const zoomLabel = document.getElementById('pdfZoomLabel');
   const pageLabel = document.getElementById('pdfPageLabel');
   const pageNumFooter = document.getElementById('pdfPageFooter');
@@ -49,9 +126,28 @@ document.addEventListener('DOMContentLoaded', () => {
     if (btnNextPage) btnNextPage.disabled = !pdfDoc || currentPage >= totalPages;
   };
 
+  const bakeCanvasWatermark = (ctx, width, height, text) => {
+    if (!text) return;
+    ctx.save();
+    ctx.font = '600 13px "Source Sans 3", sans-serif';
+    ctx.fillStyle = 'rgba(104, 15, 29, 0.14)';
+    ctx.textAlign = 'center';
+    ctx.translate(width / 2, height / 2);
+    ctx.rotate(-Math.PI / 6);
+    const stepX = 380;
+    const stepY = 160;
+    for (let y = -height; y <= height; y += stepY) {
+      for (let x = -width; x <= width; x += stepX) {
+        ctx.fillText(text, x, y);
+      }
+    }
+    ctx.restore();
+  };
+
   const renderPdfPage = (num) => {
     if (!pdfDoc || !pdfCanvas) return;
     isRendering = true;
+    const watermarkText = pdfViewer ? (pdfViewer.getAttribute('data-watermark') || '') : '';
     pdfDoc.getPage(num).then((page) => {
       const scale = (zoom / 100) * 1.25;
       const viewport = page.getViewport({ scale });
@@ -60,7 +156,9 @@ document.addEventListener('DOMContentLoaded', () => {
       pdfCanvas.width = viewport.width;
 
       const renderTask = page.render({ canvasContext: ctx, viewport });
-      return renderTask.promise;
+      return renderTask.promise.then(() => {
+        bakeCanvasWatermark(ctx, pdfCanvas.width, pdfCanvas.height, watermarkText);
+      });
     }).then(() => {
       isRendering = false;
       updateToolbar();
@@ -90,10 +188,37 @@ document.addEventListener('DOMContentLoaded', () => {
   };
 
   if (pdfViewer) {
-    // Anti-scraping / right-click deterrent inside protected PDF viewer
+    // Anti-scraping, print, copy, and screenshot deterrents inside protected PDF viewer
     pdfViewer.addEventListener('contextmenu', (e) => e.preventDefault());
+    pdfViewer.addEventListener('dragstart', (e) => e.preventDefault());
+    pdfViewer.addEventListener('selectstart', (e) => e.preventDefault());
+    pdfViewer.addEventListener('copy', (e) => e.preventDefault());
 
     const pdfUrl = pdfViewer.getAttribute('data-pdf-url') || '';
+    if (pdfUrl) {
+      document.addEventListener('keydown', (e) => {
+        const key = (e.key || '').toLowerCase();
+        if ((e.ctrlKey || e.metaKey) && (key === 's' || key === 'p' || key === 'u')) {
+          e.preventDefault();
+        }
+        if (key === 'printscreen' && pdfPrivacyVeil) {
+          pdfPrivacyVeil.hidden = false;
+          setTimeout(() => {
+            if (document.hasFocus()) pdfPrivacyVeil.hidden = true;
+          }, 1500);
+        }
+      });
+
+      if (pdfPrivacyVeil) {
+        window.addEventListener('blur', () => {
+          pdfPrivacyVeil.hidden = false;
+        });
+        window.addEventListener('focus', () => {
+          pdfPrivacyVeil.hidden = true;
+        });
+      }
+    }
+
     if (pdfUrl && pdfCanvas && typeof window.pdfjsLib !== 'undefined') {
       window.pdfjsLib.GlobalWorkerOptions.workerSrc =
         'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js';
@@ -109,7 +234,6 @@ document.addEventListener('DOMContentLoaded', () => {
           renderPdfPage(currentPage);
         })
         .catch(() => {
-          // Keep cover-page fallback visible if PDF fails to load
           updateToolbar();
         });
     } else {

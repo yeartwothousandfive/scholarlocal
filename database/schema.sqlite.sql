@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS studies (
   abstract TEXT NOT NULL,
   keywords TEXT NOT NULL DEFAULT '',
   extracted_text TEXT DEFAULT '',
+  extraction_method TEXT NOT NULL DEFAULT 'manual',
   pdf_filename TEXT DEFAULT NULL,
   file_status TEXT NOT NULL DEFAULT 'available' CHECK (file_status IN ('available','metadata-only')),
   review_status TEXT NOT NULL DEFAULT 'approved' CHECK (review_status IN ('approved','pending','revision')),
@@ -65,6 +66,26 @@ CREATE TABLE IF NOT EXISTS system_settings (
   setting_value TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '',
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS study_vectors (
+  study_id INTEGER PRIMARY KEY REFERENCES studies(id) ON DELETE CASCADE,
+  token_count INTEGER NOT NULL DEFAULT 0,
+  tf_json TEXT NOT NULL DEFAULT '{}',
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS corpus_idf (
+  token TEXT PRIMARY KEY,
+  df INTEGER NOT NULL DEFAULT 0,
+  idf REAL NOT NULL DEFAULT 1.0,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS rate_limits (
+  bucket_key TEXT PRIMARY KEY,
+  hits INTEGER NOT NULL DEFAULT 0,
+  window_start INTEGER NOT NULL
 );
 
 -- Indexes matching MySQL schema

@@ -2136,3 +2136,123 @@ nav .login-nav.active {
     align-items: flex-start;
   }
 }
+
+/* Admin PDF Auto-Extract & OCR Status */
+.pdf-auto-extract-box {
+  background: var(--cream);
+  border: 1px dashed var(--maroon-800);
+  border-radius: 6px;
+  padding: 16px 18px;
+  display: grid;
+  gap: 10px;
+}
+.pdf-auto-extract-box label strong {
+  display: block;
+  color: var(--maroon-950);
+  font-size: 14px;
+}
+.pdf-auto-extract-box label small {
+  display: block;
+  color: var(--ink-500);
+  font-size: 12.5px;
+  margin-top: 3px;
+}
+.pdf-extract-status {
+  padding: 10px 12px;
+  border-radius: 4px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.pdf-extract-status.loading {
+  background: var(--gold-100);
+  color: var(--maroon-900);
+}
+.pdf-extract-status.success {
+  background: #e6f4ea;
+  color: #1e5631;
+}
+.pdf-extract-status.warning {
+  background: #fff4e5;
+  color: #8a4b00;
+}
+.pdf-extract-status.error {
+  background: var(--maroon-100);
+  color: var(--maroon-800);
+}
+
+/* Tiled Dynamic Watermark, Privacy Veil & Print Safeguards */
+.pdf-viewer {
+  user-select: none;
+  -webkit-user-select: none;
+}
+.pdf-watermark-tiled {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 48px 24px;
+  align-content: center;
+  justify-items: center;
+  padding: 24px;
+  pointer-events: none;
+}
+.pdf-watermark-tiled span {
+  font-size: 11px;
+  opacity: 0.45;
+  transform: rotate(-22deg);
+  white-space: nowrap;
+}
+.pdf-privacy-veil {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  background: rgba(31, 17, 20, 0.92);
+  color: var(--paper);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 24px;
+  font-weight: 700;
+  font-size: 14px;
+  backdrop-filter: blur(8px);
+}
+.pdf-privacy-veil[hidden] {
+  display: none;
+}
+@media print {
+  .pdf-viewer,
+  .pdf-render-canvas {
+    display: none !important;
+  }
+}
+
+/* Explicit Tablet (768-1279px) & Small Mobile (>=360px) Breakpoint Refinements */
+@media (max-width: 1279px) and (min-width: 768px) {
+  .content-wrap, .nav-shell, .collection-section, .hero-inner {
+    width: min(100% - 40px, 1180px);
+  }
+  .document-layout {
+    grid-template-columns: minmax(0, 1fr) 290px;
+    gap: 24px;
+  }
+  .admin-shell {
+    grid-template-columns: 230px minmax(0, 1fr);
+  }
+}
+@media (max-width: 767px) {
+  .pdf-watermark-tiled {
+    grid-template-columns: 1fr;
+  }
+  .pdf-watermark-tiled span {
+    font-size: 9.5px;
+  }
+}
+@media (max-width: 480px) {
+  .content-wrap, .nav-shell, .collection-section, .hero-inner {
+    width: calc(100% - 24px);
+  }
+  .viewer-toolbar {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+  }
+}

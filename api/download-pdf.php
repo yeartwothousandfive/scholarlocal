@@ -2,12 +2,15 @@
 declare(strict_types=1);
 
 require_once dirname(__DIR__) . '/includes/auth.php';
+require_once dirname(__DIR__) . '/includes/rate_limit.php';
 
 $user = current_user();
 if (!$user) {
     http_response_code(401);
     exit('Authentication required to download repository PDFs.');
 }
+
+enforce_rate_limit('download_pdf', 20, 60, $user, false);
 
 $studyId = (int) ($_GET['study_id'] ?? 0);
 if ($studyId <= 0) {
@@ -60,6 +63,7 @@ header('Content-Disposition: attachment; filename="' . $cleanHeaderName . '"');
 header('Content-Length: ' . (string) filesize($filePath));
 header('Cache-Control: private, no-store, max-age=0');
 header('X-Content-Type-Options: nosniff');
+header('X-Robots-Tag: noindex, nofollow');
 
 readfile($filePath);
 exit;
