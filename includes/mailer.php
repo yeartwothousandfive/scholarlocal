@@ -1,139 +1,173 @@
 <?php
 declare(strict_types=1);
 
+use PHPMailer\PHPMailer\Exception as MailerException;
 use PHPMailer\PHPMailer\PHPMailer;
-use PHPMailer\PHPMailer\Exception;
 
-require_once dirname(__DIR__) . '/vendor/autoload.php';
-
-$localMailConfig = dirname(__DIR__) . '/config/mail.local.php';
-if (is_file($localMailConfig)) {
-    require_once $localMailConfig;
+$autoloadPath = __DIR__ . '/../vendor/autoload.php';
+if (is_file($autoloadPath)) {
+    require_once $autoloadPath;
 }
 
 /**
- * Resolves SMTP configuration from environment variables (Render/Docker)
- * with optional fallback to local config/mail.local.php constants.
- *
- * @return array{
- *   host: string,
- *   port: int,
- *   encryption: string,
- *   username: string,
- *   password: string,
- *   from_address: string,
- *   from_name: string
- * }
+ * Load mail settings from environment variables with optional local file fallback.
  */
-function get_mail_config(): array
+function get_mailer_config(): array
 {
-    $env = static function (string $primary, string $alias = '', string $constName = '', string $default = ''): string {
-        $v = getenv($primary);
-        if ($v !== false && trim($v) !== '') {
-            return trim($v);
+    static $cached = null;
+    if ($cached !== null) {
+        return $cached;
+    }
+
+    $local = [];
+    $localPath = __DIR__ . '/../config/mail.local.php';
+    if (is_file($localPath)) {
+        $loaded = require $localPath;
+        if (is_array($loaded)) {
+            $local = $loaded;
         }
-        if ($alias !== '') {
-            $a = getenv($alias);
-            if ($a !== false && trim($a) !== '') {
-                return trim($a);
-            }
+    }
+
+    $envOrLocal = static function (string $envKey, string $localKey, string $default = '') use ($local): string {
+        $envVal = getenv($envKey);
+        if ($envVal !== false && trim((string) $envVal) !== '') {
+            return trim((string) $envVal);
         }
-        if ($constName !== '' && defined($constName)) {
-            return trim((string) constant($constName));
-        }
-        return $default;
+        return isset($local[$localKey]) ? trim((string) $local[$localKey]) : $default;
     };
 
-    $host = $env('MAIL_HOST', 'SCHOLARLOCAL_MAIL_HOST', 'MAIL_HOST', '');
-    $portRaw = $env('MAIL_PORT', 'SCHOLARLOCAL_MAIL_PORT', 'MAIL_PORT', '587');
-    $port = (int) $portRaw;
-    if ($port <= 0) {
-        $port = 587;
-    }
-    $encryption = strtolower($env('MAIL_ENCRYPTION', 'SCHOLARLOCAL_MAIL_ENCRYPTION', 'MAIL_ENCRYPTION', $port === 465 ? 'ssl' : 'tls'));
-    $username = $env('MAIL_USERNAME', 'SCHOLARLOCAL_MAIL_USERNAME', 'MAIL_USERNAME', '');
-    $password = $env('MAIL_PASSWORD', 'SCHOLARLOCAL_MAIL_PASSWORD', 'MAIL_PASSWORD', '');
-    $fromAddress = $env('MAIL_FROM_ADDRESS', 'SCHOLARLOCAL_MAIL_FROM_ADDRESS', 'MAIL_FROM_ADDRESS', $username);
-    $fromName = $env('MAIL_FROM_NAME', 'SCHOLARLOCAL_MAIL_FROM_NAME', 'MAIL_FROM_NAME', 'ScholarLocal');
-
-    return [
-        'host'         => $host,
-        'port'         => $port,
-        'encryption'   => $encryption,
-        'username'     => $username,
-        'password'     => $password,
-        'from_address' => $fromAddress,
-        'from_name'    => $fromName,
+    $cached = [
+        'webhook_url'    => $envOrLocal('MAIL_WEBHOOK_URL', 'webhook_url'),
+        'webhook_secret' => $envOrLocal('MAIL_WEBHOOK_SECRET', 'webhook_secret'),
+        'host'           => $envOrLocal('MAIL_HOST', 'host'),
+        'port'           => (int) $envOrLocal('MAIL_PORT', 'port', '587'),
+        'encryption'     => strtolower($envOrLocal('MAIL_ENCRYPTION', 'encryption', 'tls')),
+        'username'       => $envOrLocal('MAIL_USERNAME', 'username'),
+        'password'       => $envOrLocal('MAIL_PASSWORD', 'password'),
+        'from_address'   => $envOrLocal('MAIL_FROM_ADDRESS', 'from_address'),
+        'from_name'      => $envOrLocal('MAIL_FROM_NAME', 'from_name', 'ScholarLocal'),
     ];
+
+    return $cached;
 }
 
 /**
- * Returns true when minimum SMTP credentials are present.
+ * Check if either the HTTPS webhook or SMTP transport is configured.
  */
 function is_mailer_configured(): bool
 {
-    $cfg = get_mail_config();
+    $cfg = get_mailer_config();
+
+    if ($cfg['webhook_url'] !== '' && $cfg['webhook_secret'] !== '') {
+        return true;
+    }
+
     return $cfg['host'] !== ''
         && $cfg['username'] !== ''
         && $cfg['password'] !== ''
         && $cfg['from_address'] !== '';
 }
 
-function sendVerificationEmail(
-    string $recipientEmail,
-    string $recipientName,
-    string $verificationCode
+/**
+ * Send email over HTTPS via Google Apps Script Web App (bypasses Render SMTP port blocks).
+ */
+function send_via_gmail_webhook(
+    string $toEmail,
+    string $subject,
+    string $htmlBody,
+    string $textBody = ''
 ): bool {
-    if (!is_mailer_configured()) {
-        error_log('ScholarLocal email error: SMTP environment variables (MAIL_HOST, MAIL_USERNAME, MAIL_PASSWORD) are not configured.');
+    $cfg = get_mailer_config();
+    if ($cfg['webhook_url'] === '' || $cfg['webhook_secret'] === '') {
         return false;
     }
 
-    $cfg = get_mail_config();
-    $mail = new PHPMailer(true);
+    $payload = [
+        'secret'   => $cfg['webhook_secret'],
+        'to'       => $toEmail,
+        'subject'  => $subject,
+        'html'     => $htmlBody,
+        'text'     => $textBody !== '' ? $textBody : strip_tags($htmlBody),
+        'fromName' => $cfg['from_name'],
+    ];
 
+    $ch = curl_init($cfg['webhook_url']);
+    if ($ch === false) {
+        error_log('ScholarLocal Mail Webhook error: failed to initialize cURL.');
+        return false;
+    }
+
+    curl_setopt_array($ch, [
+        CURLOPT_POST           => true,
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_FOLLOWLOCATION => true,
+        CURLOPT_TIMEOUT        => 12,
+        CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
+        CURLOPT_POSTFIELDS     => json_encode($payload, JSON_UNESCAPED_UNICODE),
+    ]);
+
+    $response = curl_exec($ch);
+    $status   = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $curlErr  = curl_error($ch);
+    curl_close($ch);
+
+    $decoded = is_string($response) ? json_decode($response, true) : null;
+    if ($response === false || $status < 200 || $status >= 300 || empty($decoded['ok'])) {
+        error_log("ScholarLocal Mail Webhook error (HTTP {$status}): " . ($curlErr ?: (string) $response));
+        return false;
+    }
+
+    return true;
+}
+
+/**
+ * Send an email using the HTTPS webhook if configured, otherwise PHPMailer SMTP.
+ */
+function send_mail(
+    string $toEmail,
+    string $subject,
+    string $htmlBody,
+    string $textBody = '',
+    string $toName = ''
+): bool {
+    $cfg = get_mailer_config();
+
+    if ($cfg['webhook_url'] !== '' && $cfg['webhook_secret'] !== '') {
+        return send_via_gmail_webhook($toEmail, $subject, $htmlBody, $textBody);
+    }
+
+    if (!is_mailer_configured() || !class_exists(PHPMailer::class)) {
+        error_log('ScholarLocal Mailer error: mailer not configured or PHPMailer missing.');
+        return false;
+    }
+
+    $mail = new PHPMailer(true);
     try {
         $mail->isSMTP();
-        $mail->CharSet   = 'UTF-8';
-        $mail->Timeout   = 12;
-        $mail->Host      = $cfg['host'];
-        $mail->SMTPAuth  = true;
-        $mail->Username  = $cfg['username'];
-        $mail->Password  = $cfg['password'];
-        $mail->Port      = $cfg['port'];
+        $mail->Host       = $cfg['host'];
+        $mail->SMTPAuth   = true;
+        $mail->Username   = $cfg['username'];
+        $mail->Password   = $cfg['password'];
+        $mail->Port       = $cfg['port'];
+        $mail->Timeout    = 12;
+        $mail->CharSet    = 'UTF-8';
 
-        if ($cfg['encryption'] === 'ssl' || $cfg['encryption'] === 'smtps') {
+        if ($cfg['encryption'] === 'ssl') {
             $mail->SMTPSecure = PHPMailer::ENCRYPTION_SMTPS;
-        } elseif ($cfg['encryption'] === 'none') {
-            $mail->SMTPSecure = '';
-            $mail->SMTPAutoTLS = false;
-        } else {
+        } elseif ($cfg['encryption'] === 'tls') {
             $mail->SMTPSecure = PHPMailer::ENCRYPTION_STARTTLS;
         }
 
         $mail->setFrom($cfg['from_address'], $cfg['from_name']);
-        $mail->addAddress($recipientEmail, $recipientName);
-
-        $safeName = htmlspecialchars($recipientName, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-        $safeCode = htmlspecialchars($verificationCode, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-
+        $mail->addAddress($toEmail, $toName);
         $mail->isHTML(true);
-        $mail->Subject = 'Your ScholarLocal Verification Code';
-        $mail->Body = '
-            <div style="font-family:Arial,sans-serif;max-width:520px;margin:0 auto;padding:24px;color:#1d1d20;border:1px solid #e6dfd1;border-top:4px solid #800000;border-radius:8px;">
-                <h2 style="margin:0 0 12px;color:#800000;">Verify your ScholarLocal account</h2>
-                <p>Hello ' . $safeName . ',</p>
-                <p>Use the 6-digit verification code below to activate your PUP Institute of Technology repository account:</p>
-                <p style="font-size:32px;font-weight:700;letter-spacing:8px;color:#800000;background:#fdfbf6;padding:16px;text-align:center;border-radius:6px;border:1px solid #e6dfd1;">' . $safeCode . '</p>
-                <p>This code expires in 10 minutes. Never share this code with anyone.</p>
-                <p style="font-size:12px;color:#6b6b76;">If you did not create this account, you can safely ignore this email.</p>
-            </div>
-        ';
-        $mail->AltBody = "Your ScholarLocal verification code is: {$verificationCode}. It expires in 10 minutes.";
+        $mail->Subject = $subject;
+        $mail->Body    = $htmlBody;
+        $mail->AltBody = $textBody !== '' ? $textBody : strip_tags($htmlBody);
 
         return $mail->send();
-    } catch (Exception $e) {
-        error_log('ScholarLocal email error: ' . ($mail->ErrorInfo !== '' ? $mail->ErrorInfo : $e->getMessage()));
+    } catch (MailerException $e) {
+        error_log('ScholarLocal SMTP error: ' . $e->getMessage());
         return false;
     }
 }
