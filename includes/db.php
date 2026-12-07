@@ -9,18 +9,39 @@ require_once dirname(__DIR__) . '/config/config.php';
 function ensure_sqlite_migrations(PDO $pdo): void
 {
     try {
+        // 1. Studies table incremental columns
         $cols = $pdo->query("PRAGMA table_info('studies')")->fetchAll();
-        $hasMethod = false;
-        foreach ($cols as $col) {
-            if (($col['name'] ?? '') === 'extraction_method') {
-                $hasMethod = true;
-                break;
-            }
-        }
-        if (!$hasMethod) {
+        $studyColNames = array_column($cols, 'name');
+        if (!in_array('extraction_method', $studyColNames, true)) {
             $pdo->exec("ALTER TABLE studies ADD COLUMN extraction_method TEXT NOT NULL DEFAULT 'manual'");
         }
 
+        // 2. Users table PR 3 email verification columns
+        $userCols = $pdo->query("PRAGMA table_info('users')")->fetchAll();
+        $userColNames = array_column($userCols, 'name');
+        $addedEmailVerified = false;
+        if (!in_array('email_verified', $userColNames, true)) {
+            $pdo->exec('ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0');
+            $addedEmailVerified = true;
+        }
+        if (!in_array('verify_code_hash', $userColNames, true)) {
+            $pdo->exec('ALTER TABLE users ADD COLUMN verify_code_hash TEXT DEFAULT NULL');
+        }
+        if (!in_array('verify_expires_at', $userColNames, true)) {
+            $pdo->exec('ALTER TABLE users ADD COLUMN verify_expires_at INTEGER DEFAULT NULL');
+        }
+        if (!in_array('verify_sent_at', $userColNames, true)) {
+            $pdo->exec('ALTER TABLE users ADD COLUMN verify_sent_at INTEGER DEFAULT NULL');
+        }
+        if (!in_array('verify_attempts', $userColNames, true)) {
+            $pdo->exec('ALTER TABLE users ADD COLUMN verify_attempts INTEGER NOT NULL DEFAULT 0');
+        }
+        if ($addedEmailVerified) {
+            // Preserve access for pre-existing active users when migrating
+            $pdo->exec("UPDATE users SET email_verified = 1 WHERE account_status = 'active'");
+        }
+
+        // 3. Auxiliary tables
         $pdo->exec(
             'CREATE TABLE IF NOT EXISTS study_vectors (
                 study_id INTEGER PRIMARY KEY REFERENCES studies(id) ON DELETE CASCADE,
@@ -44,8 +65,79 @@ function ensure_sqlite_migrations(PDO $pdo): void
                 window_start INTEGER NOT NULL
             )'
         );
+
+        // 4. Ensure email_verification_required setting exists
+        $pdo->exec(
+            "INSERT OR IGNORE INTO system_settings (setting_key, setting_value, description)
+             VALUES ('email_verification_required', 'enabled', 'Require 6-digit PUP email OTP verification for new accounts')"
+        );
     } catch (Throwable $ex) {
-        // Non-fatal migration check
+        error_log('[ScholarLocal SQLite Migration] ' . $ex->getMessage());
+    }
+}
+
+/**
+ * Ensures incremental schema additions (including PR 3 email verification columns)
+ * exist on live MySQL / TiDB Cloud databases without requiring manual SQL execution.
+ */
+function ensure_mysql_migrations(PDO $pdo): void
+{
+    static $migrated = false;
+    if ($migrated) {
+        return;
+    }
+    $migrated = true;
+
+    try {
+        $stmt = $pdo->prepare(
+            "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users'"
+        );
+        $stmt->execute();
+        $userColNames = $stmt->fetchAll(PDO::FETCH_COLUMN);
+
+        if (!empty($userColNames)) {
+            $addedEmailVerified = false;
+            if (!in_array('email_verified', $userColNames, true)) {
+                $pdo->exec('ALTER TABLE `users` ADD COLUMN `email_verified` TINYINT(1) NOT NULL DEFAULT 0 AFTER `account_status`');
+                $addedEmailVerified = true;
+            }
+            if (!in_array('verify_code_hash', $userColNames, true)) {
+                $pdo->exec('ALTER TABLE `users` ADD COLUMN `verify_code_hash` VARCHAR(255) NULL AFTER `email_verified`');
+            }
+            if (!in_array('verify_expires_at', $userColNames, true)) {
+                $pdo->exec('ALTER TABLE `users` ADD COLUMN `verify_expires_at` BIGINT UNSIGNED NULL AFTER `verify_code_hash`');
+            }
+            if (!in_array('verify_sent_at', $userColNames, true)) {
+                $pdo->exec('ALTER TABLE `users` ADD COLUMN `verify_sent_at` BIGINT UNSIGNED NULL AFTER `verify_expires_at`');
+            }
+            if (!in_array('verify_attempts', $userColNames, true)) {
+                $pdo->exec('ALTER TABLE `users` ADD COLUMN `verify_attempts` TINYINT UNSIGNED NOT NULL DEFAULT 0 AFTER `verify_sent_at`');
+            }
+            if ($addedEmailVerified) {
+                // Mark existing active accounts as verified so live users are never locked out
+                $pdo->exec("UPDATE `users` SET `email_verified` = 1 WHERE `account_status` = 'active'");
+            }
+        }
+
+        // Ensure studies.extraction_method exists on older MySQL/TiDB deployments
+        $studyStmt = $pdo->prepare(
+            "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'studies'"
+        );
+        $studyStmt->execute();
+        $studyColNames = $studyStmt->fetchAll(PDO::FETCH_COLUMN);
+        if (!empty($studyColNames) && !in_array('extraction_method', $studyColNames, true)) {
+            $pdo->exec("ALTER TABLE `studies` ADD COLUMN `extraction_method` ENUM('digital','ocr','manual','none') NOT NULL DEFAULT 'manual' AFTER `extracted_text`");
+        }
+
+        // Ensure email_verification_required toggle exists in system_settings
+        $pdo->exec(
+            "INSERT IGNORE INTO `system_settings` (`setting_key`, `setting_value`, `description`)
+             VALUES ('email_verification_required', 'enabled', 'Require 6-digit PUP email OTP verification for new accounts')"
+        );
+    } catch (Throwable $ex) {
+        error_log('[ScholarLocal MySQL Migration] ' . $ex->getMessage());
     }
 }
 
@@ -114,5 +206,6 @@ function get_db(): PDO
     }
 
     $pdo = new PDO($dsn, DB_USER, DB_PASS, $options);
+    ensure_mysql_migrations($pdo);
     return $pdo;
 }

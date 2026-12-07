@@ -80,7 +80,7 @@ $extraScripts = $canViewRealPdf
     : '';
 require __DIR__ . '/includes/header.php';
 ?>
-<main class="details-main">
+<main class="details-main" id="main-content">
     <div class="content-wrap">
         <p class="breadcrumb details-breadcrumb">
             <a href="<?= e(url('index.php')) ?>">Home</a>

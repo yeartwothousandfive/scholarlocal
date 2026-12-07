@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 require_once dirname(__DIR__) . '/includes/auth.php';
+require_once dirname(__DIR__) . '/includes/mailer.php';
 
 $admin = require_admin();
 $isSuper = is_super_admin($admin);
@@ -44,7 +45,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $isSuper && verify_csrf($_POST['csr
         $targetUserId = (int) ($_POST['user_id'] ?? 0);
         $newStatus = (string) ($_POST['account_status'] ?? 'active');
         if ($targetUserId > 0 && $targetUserId !== (int) $admin['id'] && in_array($newStatus, ['active', 'suspended'], true)) {
-            $pdo->prepare('UPDATE users SET account_status = ? WHERE id = ?')->execute([$newStatus, $targetUserId]);
+            if ($newStatus === 'active') {
+                // Activating a pending user also marks their email as admin-verified
+                $pdo->prepare('UPDATE users SET account_status = ?, email_verified = 1, verify_code_hash = NULL, verify_expires_at = NULL, verify_attempts = 0 WHERE id = ?')
+                    ->execute([$newStatus, $targetUserId]);
+            } else {
+                $pdo->prepare('UPDATE users SET account_status = ? WHERE id = ?')->execute([$newStatus, $targetUserId]);
+            }
             log_audit((int) $admin['id'], 'USER_STATUS_' . strtoupper($newStatus), 'user', $targetUserId);
             header('Location: ' . url('admin/index.php?section=users&notice=user_updated'));
             exit;
@@ -84,13 +91,15 @@ $studies = $pdo->query('SELECT * FROM studies ORDER BY id DESC')->fetchAll();
 $requests = $pdo->query(
     'SELECT dr.*, u.full_name, u.student_id, u.program FROM download_requests dr JOIN users u ON u.id = dr.user_id ORDER BY dr.id DESC'
 )->fetchAll();
-$usersList = $isSuper ? $pdo->query('SELECT id, full_name, student_id, program, email, role, account_status, created_at FROM users ORDER BY id DESC')->fetchAll() : [];
+$usersList = $isSuper ? $pdo->query('SELECT id, full_name, student_id, program, email, role, account_status, email_verified, created_at FROM users ORDER BY id DESC')->fetchAll() : [];
 $settings = $isSuper ? $pdo->query('SELECT * FROM system_settings ORDER BY setting_key ASC')->fetchAll() : [];
 $auditLogs = ($isSuper && $section === 'audit')
     ? $pdo->query(
         'SELECT a.*, u.full_name, u.email FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id ORDER BY a.id DESC LIMIT 100'
     )->fetchAll()
     : [];
+
+$smtpConfigured = is_mailer_configured();
 
 $sectionTitles = [
     'overview'   => 'Overview',
@@ -106,6 +115,8 @@ $sectionTitles = [
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="ScholarLocal Repository Administration Dashboard for PUP Institute of Technology.">
+    <meta name="theme-color" content="#800000">
     <title>Administration · <?= e(APP_NAME) ?></title>
     <link rel="icon" type="image/svg+xml" href="<?= e(url('assets/images/favicon.svg')) ?>">
     <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -114,6 +125,7 @@ $sectionTitles = [
     <link rel="stylesheet" href="<?= e(url('assets/css/style.css')) ?>">
 </head>
 <body>
+<a class="skip-link" href="#main-content">Skip to main content</a>
 <main class="admin-shell">
     <aside class="admin-sidebar">
         <a class="admin-brand" href="<?= e(url('index.php')) ?>">
@@ -127,24 +139,24 @@ $sectionTitles = [
             <?= $isSuper ? 'SUPER ADMINISTRATOR' : 'CONTENT ADMINISTRATOR' ?>
         </div>
         <nav class="admin-menu" aria-label="Administration">
-            <a class="<?= $section === 'overview' ? 'active' : '' ?>" href="<?= e(url('admin/index.php?section=overview')) ?>">Overview</a>
-            <a class="<?= $section === 'requests' ? 'active' : '' ?>" href="<?= e(url('admin/index.php?section=requests')) ?>">
+            <a class="<?= $section === 'overview' ? 'active' : '' ?>" <?= $section === 'overview' ? 'aria-current="page"' : '' ?> href="<?= e(url('admin/index.php?section=overview')) ?>">Overview</a>
+            <a class="<?= $section === 'requests' ? 'active' : '' ?>" <?= $section === 'requests' ? 'aria-current="page"' : '' ?> href="<?= e(url('admin/index.php?section=requests')) ?>">
                 Download requests
                 <?php if ($pendingRequests > 0): ?>
                     <span class="menu-count"><?= $pendingRequests ?></span>
                 <?php endif; ?>
             </a>
-            <a class="<?= $section === 'repository' ? 'active' : '' ?>" href="<?= e(url('admin/index.php?section=repository')) ?>">Repository &amp; Upload</a>
+            <a class="<?= $section === 'repository' ? 'active' : '' ?>" <?= $section === 'repository' ? 'aria-current="page"' : '' ?> href="<?= e(url('admin/index.php?section=repository')) ?>">Repository &amp; Upload</a>
             <?php if ($isSuper): ?>
-                <a class="<?= $section === 'users' ? 'active' : '' ?>" href="<?= e(url('admin/index.php?section=users')) ?>">User management</a>
-                <a class="<?= $section === 'settings' ? 'active' : '' ?>" href="<?= e(url('admin/index.php?section=settings')) ?>">System settings</a>
-                <a class="<?= $section === 'audit' ? 'active' : '' ?>" href="<?= e(url('admin/index.php?section=audit')) ?>">Audit logs</a>
+                <a class="<?= $section === 'users' ? 'active' : '' ?>" <?= $section === 'users' ? 'aria-current="page"' : '' ?> href="<?= e(url('admin/index.php?section=users')) ?>">User management</a>
+                <a class="<?= $section === 'settings' ? 'active' : '' ?>" <?= $section === 'settings' ? 'aria-current="page"' : '' ?> href="<?= e(url('admin/index.php?section=settings')) ?>">System settings</a>
+                <a class="<?= $section === 'audit' ? 'active' : '' ?>" <?= $section === 'audit' ? 'aria-current="page"' : '' ?> href="<?= e(url('admin/index.php?section=audit')) ?>">Audit logs</a>
             <?php endif; ?>
         </nav>
         <a class="admin-signout" href="<?= e(url('logout.php?token=' . urlencode(csrf_token()))) ?>">Sign out</a>
     </aside>
 
-    <section class="admin-content">
+    <section class="admin-content" id="main-content">
         <header class="admin-topbar">
             <div>
                 <p class="eyebrow maroon"><?= $isSuper ? 'SYSTEM GOVERNANCE' : 'REPOSITORY MANAGEMENT' ?></p>
@@ -160,7 +172,7 @@ $sectionTitles = [
         </header>
 
         <?php if ($notice !== ''): ?>
-            <div class="admin-notice <?= e($noticeType) ?>" role="status"><?= e($notice) ?></div>
+            <div class="admin-notice <?= e($noticeType) ?>" role="status" aria-live="polite"><?= e($notice) ?></div>
         <?php endif; ?>
 
         <?php if ($section === 'overview'): ?>
@@ -290,7 +302,7 @@ $sectionTitles = [
                             <small><?= $editStudy && !empty($editStudy['pdf_filename']) ? 'Leave empty to keep ' . e($editStudy['pdf_filename']) . ' — or upload a replacement PDF (max 20 MB)' : 'Upload a digital or scanned PDF (max 20 MB) to automatically run OCR and fill Title, Authors, Program, Year, Keywords, and Abstract. Manual entry serves as fallback.' ?></small>
                         </label>
                         <input id="pdfAutoExtractInput" name="pdf_file" type="file" accept="application/pdf">
-                        <div class="pdf-extract-status" id="pdfExtractStatus" hidden role="status"></div>
+                        <div class="pdf-extract-status" id="pdfExtractStatus" hidden role="status" aria-live="polite"></div>
                     </div>
                     <label class="full">
                         Study Title
@@ -416,12 +428,14 @@ $sectionTitles = [
                                 <th>Account ID</th>
                                 <th>Program</th>
                                 <th>Role</th>
+                                <th>Verification</th>
                                 <th>Status</th>
                                 <th>Action</th>
                             </tr>
                         </thead>
                         <tbody>
                             <?php foreach ($usersList as $u): ?>
+                                <?php $isVerified = (int) ($u['email_verified'] ?? 0) === 1; ?>
                                 <tr>
                                     <td>
                                         <strong><?= e($u['full_name']) ?></strong>
@@ -430,6 +444,7 @@ $sectionTitles = [
                                     <td><?= e($u['student_id']) ?></td>
                                     <td><?= e($u['program']) ?></td>
                                     <td><?= e(ucfirst(str_replace('_', ' ', $u['role']))) ?></td>
+                                    <td><span class="status <?= $isVerified ? 'approved' : 'pending' ?>"><?= $isVerified ? 'verified' : 'unverified' ?></span></td>
                                     <td><span class="status <?= e($u['account_status']) ?>"><?= e($u['account_status']) ?></span></td>
                                     <td>
                                         <?php if ((int) $u['id'] !== (int) $admin['id']): ?>
@@ -459,6 +474,13 @@ $sectionTitles = [
                         <p class="eyebrow maroon">REPOSITORY CONFIGURATION</p>
                         <h2>System settings</h2>
                     </div>
+                </div>
+                <div class="smtp-status-banner <?= $smtpConfigured ? 'ok' : 'warn' ?>" role="status">
+                    <?php if ($smtpConfigured): ?>
+                        <strong>SMTP Mail Service: Configured</strong> — 6-digit OTP email verification is ready for live registration.
+                    <?php else: ?>
+                        <strong>SMTP Mail Service: Not Configured</strong> — Set <code>MAIL_HOST</code>, <code>MAIL_PORT</code>, <code>MAIL_USERNAME</code>, <code>MAIL_PASSWORD</code>, and <code>MAIL_FROM_ADDRESS</code> in Render Environment Variables (or disable <em>Email Verification Required</em> below for testing).
+                    <?php endif; ?>
                 </div>
                 <div class="settings-list">
                     <?php foreach ($settings as $set): ?>

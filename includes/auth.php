@@ -1,12 +1,12 @@
 <?php
 declare(strict_types=1);
 
+require_once __DIR__ . '/security.php';
 require_once __DIR__ . '/db.php';
 require_once __DIR__ . '/settings.php';
 
 if (session_status() === PHP_SESSION_NONE) {
-    $isHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
-        || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https');
+    $isHttps = scholarlocal_is_https();
     session_set_cookie_params([
         'lifetime' => 60 * 60 * 8,
         'path'     => '/',
@@ -79,7 +79,7 @@ function current_user(): ?array
     }
 
     $pdo = get_db();
-    $stmt = $pdo->prepare('SELECT id, full_name, student_id, program, email, role, account_status FROM users WHERE id = ? LIMIT 1');
+    $stmt = $pdo->prepare('SELECT id, full_name, student_id, program, email, role, account_status, email_verified FROM users WHERE id = ? LIMIT 1');
     $stmt->execute([(int) $_SESSION['user_id']]);
     $row = $stmt->fetch();
 

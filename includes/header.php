@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 $pageTitle = $pageTitle ?? APP_NAME . ' · ' . APP_SUBTITLE;
+$pageDescription = $pageDescription ?? 'ScholarLocal — Web-based research repository with TF-IDF and Cosine Similarity search for PUP Institute of Technology students and faculty.';
 $activeNav = $activeNav ?? '';
 $extraHead = $extraHead ?? '';
 $user = current_user();
@@ -11,6 +12,8 @@ $user = current_user();
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="<?= e($pageDescription) ?>">
+    <meta name="theme-color" content="#800000">
     <title><?= e($pageTitle) ?></title>
     <link rel="icon" type="image/svg+xml" href="<?= e(url('assets/images/favicon.svg')) ?>">
     <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -20,6 +23,7 @@ $user = current_user();
     <link rel="stylesheet" href="<?= e(url('assets/css/style.css')) ?>">
 </head>
 <body>
+<a class="skip-link" href="#main-content">Skip to main content</a>
 <div class="app-shell">
     <header class="site-header">
         <div class="topline"></div>
@@ -32,14 +36,14 @@ $user = current_user();
                 </span>
             </a>
             <nav aria-label="Primary navigation">
-                <a class="nav-link <?= $activeNav === 'home' ? 'active' : '' ?>" href="<?= e(url('index.php')) ?>">Home</a>
-                <a class="nav-link <?= $activeNav === 'browse' ? 'active' : '' ?>" href="<?= e(url('browse.php')) ?>">Browse All Studies</a>
-                <a class="nav-link <?= $activeNav === 'about' ? 'active' : '' ?>" href="<?= e(url('about.php')) ?>">About</a>
+                <a class="nav-link <?= $activeNav === 'home' ? 'active' : '' ?>" <?= $activeNav === 'home' ? 'aria-current="page"' : '' ?> href="<?= e(url('index.php')) ?>">Home</a>
+                <a class="nav-link <?= $activeNav === 'browse' ? 'active' : '' ?>" <?= $activeNav === 'browse' ? 'aria-current="page"' : '' ?> href="<?= e(url('browse.php')) ?>">Browse All Studies</a>
+                <a class="nav-link <?= $activeNav === 'about' ? 'active' : '' ?>" <?= $activeNav === 'about' ? 'aria-current="page"' : '' ?> href="<?= e(url('about.php')) ?>">About</a>
                 <?php if ($user && is_admin($user)): ?>
-                    <a class="nav-link <?= $activeNav === 'admin' ? 'active' : '' ?>" href="<?= e(url('admin/index.php')) ?>">Admin Panel</a>
+                    <a class="nav-link <?= $activeNav === 'admin' ? 'active' : '' ?>" <?= $activeNav === 'admin' ? 'aria-current="page"' : '' ?> href="<?= e(url('admin/index.php')) ?>">Admin Panel</a>
                 <?php endif; ?>
                 <?php if ($user): ?>
-                    <a class="login-nav <?= $activeNav === 'account' ? 'active' : '' ?>" href="<?= e(url('account.php')) ?>" title="Account &amp; Download Requests">
+                    <a class="login-nav <?= $activeNav === 'account' ? 'active' : '' ?>" <?= $activeNav === 'account' ? 'aria-current="page"' : '' ?> href="<?= e(url('account.php')) ?>" title="Account &amp; Download Requests">
                         <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>
                         <?= e(explode(' ', trim($user['full_name']))[0] ?: 'Account') ?>
                     </a>

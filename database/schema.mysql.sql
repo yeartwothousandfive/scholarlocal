@@ -1,4 +1,4 @@
--- ScholarLocal MySQL / MariaDB Schema & Seed Data
+-- ScholarLocal MySQL / MariaDB / TiDB Schema & Seed Data
 -- PUP Institute of Technology Research Repository
 
 CREATE DATABASE IF NOT EXISTS `scholarlocal_db`
@@ -17,6 +17,11 @@ CREATE TABLE IF NOT EXISTS `users` (
   `password_hash` VARCHAR(255) NOT NULL,
   `role` ENUM('student','faculty','admin','super_admin') NOT NULL DEFAULT 'student',
   `account_status` ENUM('active','pending','suspended') NOT NULL DEFAULT 'active',
+  `email_verified` TINYINT(1) NOT NULL DEFAULT 0,
+  `verify_code_hash` VARCHAR(255) NULL,
+  `verify_expires_at` BIGINT UNSIGNED NULL,
+  `verify_sent_at` BIGINT UNSIGNED NULL,
+  `verify_attempts` TINYINT UNSIGNED NOT NULL DEFAULT 0,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
   UNIQUE KEY `uq_users_email` (`email`),
@@ -123,12 +128,12 @@ CREATE TABLE IF NOT EXISTS `rate_limits` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- Seed accounts (SEED: prefix is automatically hashed with PHP PASSWORD_BCRYPT on first login)
-INSERT IGNORE INTO `users` (`full_name`, `student_id`, `program`, `email`, `password_hash`, `role`, `account_status`) VALUES
-('Office of the Director', 'ADMIN-0001', 'STAFF', 'director@pup.edu.ph', 'SEED:Admin@2026!', 'super_admin', 'active'),
-('Repository Office', 'ADMIN-0002', 'STAFF', 'repo.admin@pup.edu.ph', 'SEED:Admin@2026!', 'admin', 'active'),
-('Instr. Marisol D. Payra', 'FAC-00105', 'DIT', 'prof.payra@pup.edu.ph', 'SEED:Faculty@2026!', 'faculty', 'active'),
-('Juan M. Dela Cruz', '2024-00128-MN-0', 'DIT', 'juan.delacruz@iskolarngbayan.pup.edu.ph', 'SEED:Student@2026!', 'student', 'active'),
-('Angela M. Reyes', '2024-00129-MN-0', 'DCET', 'angela.reyes@iskolarngbayan.pup.edu.ph', 'SEED:Student@2026!', 'student', 'active');
+INSERT IGNORE INTO `users` (`full_name`, `student_id`, `program`, `email`, `password_hash`, `role`, `account_status`, `email_verified`) VALUES
+('Office of the Director', 'ADMIN-0001', 'STAFF', 'director@pup.edu.ph', 'SEED:Admin@2026!', 'super_admin', 'active', 1),
+('Repository Office', 'ADMIN-0002', 'STAFF', 'repo.admin@pup.edu.ph', 'SEED:Admin@2026!', 'admin', 'active', 1),
+('Instr. Marisol D. Payra', 'FAC-00105', 'DIT', 'prof.payra@pup.edu.ph', 'SEED:Faculty@2026!', 'faculty', 'active', 1),
+('Juan M. Dela Cruz', '2024-00128-MN-0', 'DIT', 'juan.delacruz@iskolarngbayan.pup.edu.ph', 'SEED:Student@2026!', 'student', 'active', 1),
+('Angela M. Reyes', '2024-00129-MN-0', 'DCET', 'angela.reyes@iskolarngbayan.pup.edu.ph', 'SEED:Student@2026!', 'student', 'active', 1);
 
 -- Seed approved PUP ITECH studies
 INSERT IGNORE INTO `studies` (`slug`, `title`, `authors`, `year`, `department`, `program`, `abstract`, `keywords`, `extracted_text`, `pdf_filename`, `file_status`, `review_status`, `view_count`) VALUES
@@ -145,5 +150,6 @@ INSERT IGNORE INTO `studies` (`slug`, `title`, `authors`, `year`, `department`, 
 INSERT IGNORE INTO `system_settings` (`setting_key`, `setting_value`, `description`) VALUES
 ('public_repository_access', 'enabled', 'Allow visitors to browse approved study metadata and abstracts'),
 ('student_self_registration', 'enabled', 'Accept verified PUP institutional email accounts'),
+('email_verification_required', 'enabled', 'Require 6-digit PUP email OTP verification for new accounts'),
 ('submission_review_required', 'enabled', 'Require administrator approval before publishing new studies'),
 ('pdf_watermark_enabled', 'enabled', 'Apply dynamic user-watermarking in the protected PDF viewer');

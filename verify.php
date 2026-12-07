@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/includes/auth.php';
+require_once __DIR__ . '/includes/rate_limit.php';
 require_once __DIR__ . '/includes/verification.php';
 
 $pdo = get_db();
@@ -21,28 +22,32 @@ function load_account(PDO $pdo, int $id): array|false
 
 function finish_verified_login(array $account): void
 {
+    $next = safe_redirect_path((string) ($_SESSION['verify_next'] ?? ''), 'index.php');
     session_regenerate_id(true);
-    unset($_SESSION['pending_verify_user'], $_SESSION['verify_flash']);
+    unset($_SESSION['pending_verify_user'], $_SESSION['verify_flash'], $_SESSION['verify_next']);
     $_SESSION['user_id'] = (int) $account['id'];
     $_SESSION['user_role'] = $account['role'];
     log_audit((int) $account['id'], 'USER_EMAIL_VERIFIED', 'user', (int) $account['id'], 'Verified email address');
-    header('Location: ' . url('index.php'));
+    header('Location: ' . url($next));
     exit;
 }
 
 $account = load_account($pdo, $pendingId);
 if (!$account) {
-    unset($_SESSION['pending_verify_user']);
+    unset($_SESSION['pending_verify_user'], $_SESSION['verify_next']);
     header('Location: ' . url('login.php'));
     exit;
 }
-if ((int) ($account['email_verified'] ?? 0) === 1) {
+if ((int) ($account['email_verified'] ?? 0) === 1 && $account['account_status'] === 'active') {
     finish_verified_login($account);
 }
 
-// Hide part of the email, e.g. so***@iskolarngbayan.pup.edu.ph
-[$local, $domain] = explode('@', (string) $account['email'], 2) + ['', ''];
-$maskedEmail = substr($local, 0, 2) . str_repeat('*', max(3, strlen($local) - 2)) . '@' . $domain;
+// Mask part of the email, e.g. so***@iskolarngbayan.pup.edu.ph
+$emailParts = explode('@', (string) $account['email'], 2);
+$local = $emailParts[0] ?? '';
+$domain = $emailParts[1] ?? '';
+$visiblePrefix = strlen($local) >= 2 ? substr($local, 0, 2) : substr($local, 0, 1);
+$maskedEmail = $visiblePrefix . str_repeat('*', max(3, strlen($local) - strlen($visiblePrefix))) . '@' . $domain;
 
 $message = '';
 $messageType = 'error';
@@ -58,6 +63,7 @@ if ($flash === 'sent') {
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    enforce_rate_limit('auth_verify', 20, 300, null, false);
     if (!verify_csrf($_POST['csrf_token'] ?? '')) {
         $message = 'Session expired. Please refresh and try again.';
         $hasError = true;
@@ -65,6 +71,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $wait = VERIFY_RESEND_COOLDOWN - (time() - (int) ($account['verify_sent_at'] ?? 0));
         if ($wait > 0) {
             $message = "Please wait {$wait} seconds before requesting a new code.";
+        } elseif (!is_mailer_configured()) {
+            $message = 'Email delivery is not configured on the server yet. Please contact the repository administrator.';
         } elseif (send_verification_code($pdo, $account)) {
             $message = 'A new code was sent to ' . $maskedEmail . '.';
             $messageType = 'success';
@@ -72,7 +80,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $message = 'We could not send the email. Please try again in a moment.';
         }
     } else {
-        $code = preg_replace('/\D/', '', (string) ($_POST['code'] ?? ''));
+        $code = preg_replace('/\D/', '', (string) ($_POST['code'] ?? '')) ?? '';
 
         if (strlen($code) !== 6) {
             $message = 'Enter the 6-digit code from your email.';
@@ -90,7 +98,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             };
         }
     }
-    $account = load_account($pdo, $pendingId) ?: $account;   // refresh attempts / timers
+    $account = load_account($pdo, $pendingId) ?: $account;
 }
 
 $expiresIn = max(0, (int) ($account['verify_expires_at'] ?? 0) - time());
@@ -102,6 +110,8 @@ $triesLeft = max(0, VERIFY_MAX_ATTEMPTS - (int) ($account['verify_attempts'] ?? 
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="Verify your PUP institutional email address to activate your ScholarLocal account.">
+    <meta name="theme-color" content="#800000">
     <title>Verify email · <?= e(APP_NAME) ?></title>
     <link rel="icon" type="image/svg+xml" href="<?= e(url('assets/images/favicon.svg')) ?>">
     <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -110,7 +120,8 @@ $triesLeft = max(0, VERIFY_MAX_ATTEMPTS - (int) ($account['verify_attempts'] ?? 
     <link rel="stylesheet" href="<?= e(url('assets/css/style.css')) ?>">
 </head>
 <body>
-<main class="auth-main">
+<a class="skip-link" href="#main-content">Skip to main content</a>
+<main class="auth-main" id="main-content">
     <div class="watermark">
         <img class="seal seal-large" src="<?= e(url('assets/images/scholarlocal-logo.png')) ?>" alt="" aria-hidden="true">
     </div>
@@ -143,12 +154,12 @@ $triesLeft = max(0, VERIFY_MAX_ATTEMPTS - (int) ($account['verify_attempts'] ?? 
             </div>
 
             <div class="otp-meta">
-                <span id="expiry" data-seconds="<?= $expiresIn ?>"></span>
+                <span id="expiry" data-seconds="<?= $expiresIn ?>" aria-live="polite"></span>
                 <span><?= $triesLeft ?> attempt<?= $triesLeft === 1 ? '' : 's' ?> left</span>
             </div>
 
             <?php if ($message !== ''): ?>
-                <p class="form-message <?= e($messageType) ?>" role="alert"><?= e($message) ?></p>
+                <p class="form-message <?= e($messageType) ?>" role="alert" aria-live="polite"><?= e($message) ?></p>
             <?php endif; ?>
 
             <button class="auth-submit" id="verify-btn" type="submit" disabled>Verify and continue</button>
@@ -204,7 +215,6 @@ $triesLeft = max(0, VERIFY_MAX_ATTEMPTS - (int) ($account['verify_attempts'] ?? 
 
     document.getElementById('verify-form').addEventListener('submit', sync);
 
-    // Countdown timers (the server still enforces the real limits)
     var expiry = document.getElementById('expiry');
     var resend = document.getElementById('resend');
     var expiresIn = parseInt(expiry.dataset.seconds, 10) || 0;

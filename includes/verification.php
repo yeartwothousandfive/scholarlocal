@@ -1,6 +1,5 @@
-
 <?php
-
+declare(strict_types=1);
 
 require_once __DIR__ . '/mailer.php';
 
@@ -9,7 +8,7 @@ const VERIFY_RESEND_COOLDOWN = 60;
 const VERIFY_MAX_ATTEMPTS = 5;
 
 /**
- * Generates a 6-digit code, saves its hash, and emails it.
+ * Generates a 6-digit OTP code, persists its hash, and emails it to the user.
  */
 function send_verification_code(PDO $pdo, array $user): bool
 {
@@ -24,10 +23,10 @@ function send_verification_code(PDO $pdo, array $user): bool
             verify_attempts = 0
          WHERE id = ?'
     )->execute([
-        password_hash($code, PASSWORD_DEFAULT),
+        password_hash($code, PASSWORD_BCRYPT),
         $now + VERIFY_CODE_TTL,
         $now,
-        (int) $user['id']
+        (int) $user['id'],
     ]);
 
     return sendVerificationEmail(
@@ -38,7 +37,8 @@ function send_verification_code(PDO $pdo, array $user): bool
 }
 
 /**
- * Returns: ok, wrong, expired, or locked.
+ * Validates a submitted 6-digit OTP code.
+ * Returns: 'ok', 'wrong', 'expired', or 'locked'.
  */
 function check_verification_code(PDO $pdo, int $userId, string $code): string
 {
@@ -76,6 +76,7 @@ function check_verification_code(PDO $pdo, int $userId, string $code): string
             account_status = 'active',
             verify_code_hash = NULL,
             verify_expires_at = NULL,
+            verify_sent_at = NULL,
             verify_attempts = 0
          WHERE id = ?"
     )->execute([$userId]);
