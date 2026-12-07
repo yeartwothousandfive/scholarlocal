@@ -27,7 +27,7 @@ document.addEventListener('DOMContentLoaded', function () {
 HTML;
 require __DIR__ . '/includes/header.php';
 ?>
-<main>
+<main id="main-content">
     <section class="hero">
         <div class="hero-inner">
             <p class="eyebrow">PUP ITECH RESEARCH REPOSITORY</p>

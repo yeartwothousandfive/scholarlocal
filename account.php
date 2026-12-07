@@ -33,7 +33,7 @@ $pageTitle = 'My Account & Requests · ' . APP_NAME;
 $activeNav = 'account';
 require __DIR__ . '/includes/header.php';
 ?>
-<main class="page-main">
+<main class="page-main" id="main-content">
     <section class="page-banner">
         <div class="content-wrap">
             <p class="eyebrow">INSTITUTIONAL ACCOUNT</p>

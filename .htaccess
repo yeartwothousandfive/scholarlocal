@@ -1,13 +1,25 @@
 Options -Indexes
+ServerSignature Off
+ErrorDocument 404 /404.php
 
 <IfModule mod_headers.c>
-    Header set X-Content-Type-Options "nosniff"
-    Header set X-Frame-Options "SAMEORIGIN"
-    Header set Referrer-Policy "strict-origin-when-cross-origin"
+    Header always set X-Content-Type-Options "nosniff"
+    Header always set X-Frame-Options "SAMEORIGIN"
+    Header always set Referrer-Policy "strict-origin-when-cross-origin"
+    Header always set Cross-Origin-Opener-Policy "same-origin"
+    Header always set Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+    Header always unset X-Powered-By
+
+    # Static asset caching for ISO/IEC 25010:2023 Performance Efficiency
+    <FilesMatch "\.(css|js|svg|webp|png|jpe?g|ico|woff2?)$">
+        Header set Cache-Control "public, max-age=604800, immutable"
+    </FilesMatch>
 </IfModule>
 
-# Protect sensitive directories
+# Protect sensitive directories, dotfiles, and build/dependency manifests
 <IfModule mod_rewrite.c>
     RewriteEngine On
-    RewriteRule ^(config|database|includes|uploads|algo)/ - [F,L]
+    RewriteRule ^(config|database|includes|uploads|algo|vendor|scripts|docker)/ - [F,L]
+    RewriteRule (^|/)\. - [F,L]
+    RewriteRule ^(composer\.(json|lock)|Dockerfile|README\.md)$ - [F,L]
 </IfModule>

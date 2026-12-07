@@ -6,8 +6,7 @@ require_once __DIR__ . '/includes/auth.php';
 $user = current_user();
 if ($user) {
     $token = (string) ($_POST['csrf_token'] ?? $_GET['token'] ?? '');
-    // Verify CSRF token if provided; allow clean logout if token matches
-    if ($token !== '' && !verify_csrf($token)) {
+    if (!verify_csrf($token)) {
         header('Location: ' . url('index.php'));
         exit;
     }

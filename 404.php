@@ -8,7 +8,7 @@ $pageTitle = 'Document Not Found · ' . APP_NAME;
 $activeNav = '';
 require __DIR__ . '/includes/header.php';
 ?>
-<main class="page-main">
+<main class="page-main" id="main-content">
     <section class="content-wrap error-state">
         <p class="eyebrow maroon">ERROR 404</p>
         <h1>Study or page not found</h1>

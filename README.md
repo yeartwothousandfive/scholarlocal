@@ -2,7 +2,7 @@
 
 **ScholarLocal: A Web-Based Research Repository with TF-IDF and Cosine Similarity for PUP Institute of Technology Students**
 
-This package is a clean, standalone **HTML, CSS, JavaScript, PHP, and MySQL/SQLite** implementation of ScholarLocal—completely independent of Figma, Next.js, Payload CMS, and Node.js.
+This package is a clean, standalone **HTML, CSS, JavaScript, PHP, and MySQL/TiDB/SQLite** implementation of ScholarLocal aligned with **ISO/IEC 25010:2023** (SQuaRE Product Quality Model) and **Republic Act No. 10173** (Data Privacy Act of 2012).
 
 ## Directory Structure
 
@@ -12,53 +12,74 @@ scholarlocal/
 ├── browse.php                 # TF-IDF & Cosine Similarity search + sidebar filters
 ├── study.php                  # Study details, watermarked PDF.js viewer, download requests
 ├── account.php                # Student/Faculty profile & download request tracker
-├── about.php                  # About PUP ITECH ScholarLocal
-├── login.php                  # Student/Faculty login & registration (PUP email + RA 10173)
-├── logout.php                 # CSRF-aware session logout
+├── about.php                  # About PUP ITECH ScholarLocal & ISO/IEC 25010:2023 alignment
+├── login.php                  # Student/Faculty login & registration (PUP email + OTP + RA 10173)
+├── verify.php                 # 6-digit PUP email OTP verification page
+├── logout.php                 # Strict CSRF-protected session logout
 ├── 404.php                    # Branded 404 Not Found page
 ├── admin/
 │   ├── index.php              # Admin & Super Admin dashboard (requests, studies, users, settings, audit logs)
 │   └── login.php              # Repository staff portal login
 ├── api/
+│   ├── health.php             # ISO/IEC 25010:2023 JSON health probe (DB, storage, SMTP readiness)
 │   ├── search.php             # JSON TF-IDF search endpoint (with metadata & filters)
 │   ├── download-request.php   # Submit & review PDF download requests (with review notes)
 │   ├── download-pdf.php       # RBAC-protected PDF download streamer
 │   ├── view-pdf.php           # RBAC-protected inline PDF streamer for PDF.js viewer
-│   ├── study-save.php         # Admin study create/edit + validated PDF text extraction
-│   └── study-action.php       # Admin study status update & deletion endpoint
+│   ├── study-save.php         # Admin study create/edit + validated PDF text/OCR extraction
+│   ├── study-action.php       # Admin study status update, deletion & global IDF rebuild
+│   └── extract-pdf.php        # Admin AJAX PDF/OCR metadata extractor
 ├── includes/
+│   ├── security.php           # ISO/IEC 25010:2023 HTTP security headers & fail-safe exception guard
 │   ├── auth.php               # Session, CSRF, RBAC, redirect guard, and audit log helpers
-│   ├── db.php                 # PDO database connector (SQLite & MySQL)
+│   ├── db.php                 # PDO connector (MySQL/TiDB TLS + SQLite) with idempotent auto-migrations
+│   ├── mailer.php             # Env-based PHPMailer SMTP helper (Render/Docker + optional local config)
+│   ├── verification.php       # 6-digit OTP generation, TTL, cooldown, and attempt limiting
+│   ├── rate_limit.php         # Sliding-window per-session/IP rate limiter
 │   ├── settings.php           # System settings reader/writer helper
 │   ├── tfidf.php              # TF-IDF + Cosine Similarity engine (unigrams + bigrams)
-│   ├── pdf_parser.php         # PDF text extraction helper
-│   ├── header.php             # Shared header
+│   ├── pdf_parser.php         # PDF digital + Tesseract OCR text & metadata extraction helper
+│   ├── header.php             # Shared accessible header (skip-link, meta tags, aria-current)
 │   └── footer.php             # Shared footer
-├── algo/
-│   └── TF-IDF.py              # Standalone Python reference implementation synced with includes/tfidf.php
 ├── config/
-│   └── config.php             # App & database configuration (dynamic BASE_URL)
+│   ├── config.php             # App & database configuration (dynamic BASE_URL)
+│   └── mail.example.php       # Local SMTP override template (copy to mail.local.php if not using env vars)
 ├── database/
-│   ├── schema.mysql.sql       # MySQL / MariaDB schema + idempotent seed data
+│   ├── schema.mysql.sql       # MySQL / MariaDB / TiDB schema + idempotent seed data
 │   └── schema.sqlite.sql      # SQLite schema + indexes + triggers + seed data (zero-config default)
 ├── assets/
-│   ├── css/style.css          # Responsive PUP ITECH stylesheet
-│   ├── js/app.js              # PDF.js viewer controls, filter auto-submit, confirmations
+│   ├── css/style.css          # Responsive PUP ITECH stylesheet (WCAG 2.2 focus/skip/motion support)
+│   ├── js/app.js              # PDF.js viewer controls, OCR auto-fill, filter auto-submit
 │   └── images/                # Optimized logos & campus hero WebP/JPG
 └── uploads/
     └── studies/               # Protected PDF storage (blocked from direct HTTP access)
 ```
 
-## Quick Setup
+## Quick Setup & Render Deployment
 
-### Option 1: Zero-Config SQLite (Default — Local Testing)
-1. `config/config.php` defaults `DB_DRIVER` to `'sqlite'`.
-2. Deploy `scholarlocal/` to any web root or subfolder (`htdocs/`, `www/`, `public_html/`) or run `php -S localhost:8000`.
-3. Open `index.php`—`database/scholarlocal.sqlite` is automatically created and seeded from `database/schema.sqlite.sql`.
+### Render + TiDB Cloud Environment Variables
+Set these environment variables in your Render Web Service:
 
-### Option 2: MySQL / MariaDB (XAMPP, Laragon, Hostinger, cPanel)
-1. Import `database/schema.mysql.sql` into phpMyAdmin or MySQL CLI (`scholarlocal_db`).
-2. In `config/config.php` (or via environment variables `SCHOLARLOCAL_DB_DRIVER`, `SCHOLARLOCAL_DB_HOST`, `SCHOLARLOCAL_DB_NAME`, `SCHOLARLOCAL_DB_USER`, `SCHOLARLOCAL_DB_PASS`), change `DB_DRIVER` from `'sqlite'` to `'mysql'` and set your credentials.
+- **Database (TiDB Cloud Starter MySQL)**:
+  - `SCHOLARLOCAL_DB_DRIVER=mysql`
+  - `SCHOLARLOCAL_DB_HOST=<your-tidb-host>.tidbcloud.com`
+  - `SCHOLARLOCAL_DB_PORT=4000`
+  - `SCHOLARLOCAL_DB_NAME=scholarlocal_db`
+  - `SCHOLARLOCAL_DB_USER=<your-tidb-user>`
+  - `SCHOLARLOCAL_DB_PASS=<your-tidb-password>`
+  - `SCHOLARLOCAL_DB_SSL=true`
+- **SMTP Email Verification (PR 3)**:
+  - `MAIL_HOST=smtp.gmail.com`
+  - `MAIL_PORT=587`
+  - `MAIL_ENCRYPTION=tls`
+  - `MAIL_USERNAME=<your-smtp-email>`
+  - `MAIL_PASSWORD=<your-16-char-app-password>`
+  - `MAIL_FROM_ADDRESS=<your-sender-email>`
+  - `MAIL_FROM_NAME=ScholarLocal`
+
+> **Zero-downtime schema migration**: On first request after deployment, `includes/db.php` automatically adds any missing PR 3 verification columns (`email_verified`, `verify_code_hash`, `verify_expires_at`, `verify_sent_at`, `verify_attempts`) to your existing TiDB/MySQL or SQLite database and preserves active status for existing accounts.
+>
+> **Health check**: Configure Render's Health Check Path to `/api/health.php`.
 
 ## Seed Test Accounts
 - **Super Admin** (`/admin/login.php`): `director@pup.edu.ph` / `Admin@2026!`

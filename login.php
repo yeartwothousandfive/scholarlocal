@@ -3,10 +3,12 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/rate_limit.php';
+require_once __DIR__ . '/includes/verification.php';
 
 $pdo = get_db();
 $user = current_user();
 $selfRegEnabled = is_setting_enabled('student_self_registration', true);
+$verifyRequired = is_setting_enabled('email_verification_required', true);
 $mode = (($_GET['mode'] ?? 'login') === 'register' && $selfRegEnabled) ? 'register' : 'login';
 $next = safe_redirect_path((string) ($_GET['next'] ?? $_POST['next'] ?? ''), 'index.php');
 $message = '';
@@ -50,6 +52,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $message = 'Use a password with at least eight characters.';
                 } elseif (!$consent) {
                     $message = 'Please accept the Data Privacy Notice to create an account.';
+                } elseif ($verifyRequired && !is_mailer_configured()) {
+                    $message = 'Email verification is enabled, but the server SMTP settings are not configured yet. Please contact the repository administrator.';
                 } else {
                     $dup = $pdo->prepare('SELECT id FROM users WHERE email = ? OR student_id = ? LIMIT 1');
                     $dup->execute([$form['email'], $form['student_id']]);
@@ -58,15 +62,41 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     } else {
                         $role = str_ends_with($form['email'], '@pup.edu.ph') ? 'faculty' : 'student';
                         $hash = password_hash($password, PASSWORD_BCRYPT);
+                        $initialStatus = $verifyRequired ? 'pending' : 'active';
+                        $initialVerified = $verifyRequired ? 0 : 1;
+
                         $stmt = $pdo->prepare(
-                            'INSERT INTO users (full_name, student_id, program, email, password_hash, role, account_status) VALUES (?, ?, ?, ?, ?, ?, ?)'
+                            'INSERT INTO users (full_name, student_id, program, email, password_hash, role, account_status, email_verified) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
                         );
-                        $stmt->execute([$form['full_name'], $form['student_id'], $form['program'], $form['email'], $hash, $role, 'active']);
+                        $stmt->execute([
+                            $form['full_name'],
+                            $form['student_id'],
+                            $form['program'],
+                            $form['email'],
+                            $hash,
+                            $role,
+                            $initialStatus,
+                            $initialVerified,
+                        ]);
                         $newId = (int) $pdo->lastInsertId();
+                        log_audit($newId, 'USER_REGISTERED', 'user', $newId, "Registered {$role} account (status={$initialStatus})");
+
+                        if ($verifyRequired) {
+                            $sent = send_verification_code($pdo, [
+                                'id'        => $newId,
+                                'email'     => $form['email'],
+                                'full_name' => $form['full_name'],
+                            ]);
+                            $_SESSION['pending_verify_user'] = $newId;
+                            $_SESSION['verify_next'] = $next;
+                            $_SESSION['verify_flash'] = $sent ? 'sent' : 'failed';
+                            header('Location: ' . url('verify.php'));
+                            exit;
+                        }
+
                         session_regenerate_id(true);
                         $_SESSION['user_id'] = $newId;
                         $_SESSION['user_role'] = $role;
-                        log_audit($newId, 'USER_REGISTERED', 'user', $newId, "Registered {$role} account");
                         header('Location: ' . url($next));
                         exit;
                     }
@@ -85,6 +115,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                 if (!$found || !verify_user_password($pdo, $found, $password)) {
                     $message = 'The email or password is incorrect.';
+                } elseif (
+                    $found['account_status'] === 'pending'
+                    && (int) ($found['email_verified'] ?? 0) === 0
+                    && $verifyRequired
+                ) {
+                    if (!is_mailer_configured()) {
+                        $message = 'Your account requires email verification, but server SMTP settings are not configured yet. Please contact the repository administrator.';
+                    } else {
+                        $_SESSION['pending_verify_user'] = (int) $found['id'];
+                        $_SESSION['verify_next'] = $next;
+                        $expired = time() > (int) ($found['verify_expires_at'] ?? 0);
+                        $cooldownPassed = (time() - (int) ($found['verify_sent_at'] ?? 0)) >= VERIFY_RESEND_COOLDOWN;
+                        if (empty($found['verify_code_hash']) || ($expired && $cooldownPassed)) {
+                            $sent = send_verification_code($pdo, $found);
+                            $_SESSION['verify_flash'] = $sent ? 'sent' : 'failed';
+                        }
+                        header('Location: ' . url('verify.php'));
+                        exit;
+                    }
                 } elseif ($found['account_status'] !== 'active') {
                     $message = 'This account is ' . (string) $found['account_status'] . '. Contact the repository office.';
                 } else {
@@ -105,6 +154,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="Sign in or register for ScholarLocal, the PUP Institute of Technology research repository.">
+    <meta name="theme-color" content="#800000">
     <title><?= $mode === 'register' ? 'Register' : 'Sign in' ?> · <?= e(APP_NAME) ?></title>
     <link rel="icon" type="image/svg+xml" href="<?= e(url('assets/images/favicon.svg')) ?>">
     <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -113,7 +164,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     <link rel="stylesheet" href="<?= e(url('assets/css/style.css')) ?>">
 </head>
 <body>
-<main class="auth-main">
+<a class="skip-link" href="#main-content">Skip to main content</a>
+<main class="auth-main" id="main-content">
     <div class="watermark">
         <img class="seal seal-large" src="<?= e(url('assets/images/scholarlocal-logo.png')) ?>" alt="" aria-hidden="true">
     </div>
@@ -194,6 +246,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     <span>Password</span>
                     <div class="field">
                         <input name="password" type="password" minlength="8" autocomplete="<?= $mode === 'login' ? 'current-password' : 'new-password' ?>" placeholder="At least 8 characters" required>
+                        <button type="button" class="toggle-password" aria-label="Show password" aria-pressed="false">
+                            <svg class="icon-eye" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/>
+                                <circle cx="12" cy="12" r="3"/>
+                            </svg>
+                            <svg class="icon-eye-off" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display:none">
+                                <path d="M17.94 17.94A10.9 10.9 0 0 1 12 19c-6.5 0-10-7-10-7a18.5 18.5 0 0 1 5.06-5.94"/>
+                                <path d="M9.9 4.24A10.9 10.9 0 0 1 12 5c6.5 0 10 7 10 7a18.5 18.5 0 0 1-2.16 3.19"/>
+                                <path d="M1 1l22 22"/>
+                            </svg>
+                        </button>
                     </div>
                 </label>
 
@@ -215,7 +278,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 </div>
 
                 <?php if ($message !== ''): ?>
-                    <p class="form-message <?= e($messageType) ?>" role="alert"><?= e($message) ?></p>
+                    <p class="form-message <?= e($messageType) ?>" role="alert" aria-live="polite"><?= e($message) ?></p>
                 <?php endif; ?>
 
                 <button class="auth-submit" type="submit">
@@ -238,5 +301,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         <p class="security-note">Student sessions and repository staff access are kept separate.</p>
     </section>
 </main>
+
+<script>
+document.querySelectorAll('.toggle-password').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+        var input = btn.parentElement.querySelector('input');
+        var show = input.type === 'password';
+        input.type = show ? 'text' : 'password';
+        btn.setAttribute('aria-pressed', show ? 'true' : 'false');
+        btn.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
+        btn.querySelector('.icon-eye').style.display = show ? 'none' : '';
+        btn.querySelector('.icon-eye-off').style.display = show ? '' : 'none';
+    });
+});
+</script>
 </body>
 </html>
