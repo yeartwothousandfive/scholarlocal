@@ -2322,3 +2322,58 @@ textarea:focus-visible {
     scroll-behavior: auto !important;
   }
 }
+
+/* Accessible in-page confirmation modal for destructive admin actions */
+.sl-confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgba(24, 16, 18, 0.56);
+  backdrop-filter: blur(2px);
+}
+.sl-confirm-backdrop[hidden] {
+  display: none;
+}
+.sl-confirm-dialog {
+  width: 100%;
+  max-width: 460px;
+  background: #ffffff;
+  border: 1px solid var(--border, #e6dfd1);
+  border-top: 4px solid var(--maroon-800, #800000);
+  border-radius: 12px;
+  padding: 24px 26px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.22);
+}
+.sl-confirm-dialog h3 {
+  margin: 4px 0 10px;
+  font-size: 1.25rem;
+  color: var(--ink-900, #1d1d20);
+}
+.sl-confirm-dialog p#slConfirmMessage {
+  margin: 0 0 20px;
+  font-size: 0.95rem;
+  line-height: 1.55;
+  color: var(--ink-600, #4a4a52);
+}
+.sl-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+}
+.sl-confirm-danger {
+  border: 0;
+  border-radius: 8px;
+  padding: 10px 18px;
+  background: var(--maroon-800, #800000);
+  color: #ffffff;
+  font: inherit;
+  font-size: 0.92rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.sl-confirm-danger:hover {
+  background: #640000;
+}

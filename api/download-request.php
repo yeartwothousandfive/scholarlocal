@@ -21,7 +21,12 @@ if ($action === 'create') {
     $studyId = (int) ($_POST['study_id'] ?? 0);
     $purpose = trim((string) ($_POST['purpose'] ?? ''));
 
-    if ($studyId <= 0 || mb_strlen($purpose) < 10) {
+    if ($studyId <= 0) {
+        header('Location: ' . url('browse.php'));
+        exit;
+    }
+
+    if (mb_strlen($purpose) < 10) {
         header('Location: ' . url('study.php?id=' . $studyId . '&req=error'));
         exit;
     }
@@ -72,8 +77,14 @@ if ($action === 'review') {
         exit;
     }
 
-    $upd = $pdo->prepare('UPDATE download_requests SET status = ?, review_note = ?, reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP WHERE id = ?');
-    $upd->execute([$newStatus, $reviewNote !== '' ? $reviewNote : null, (int) $user['id'], $requestId]);
+    if ($newStatus === 'pending') {
+        // Reopening clears reviewer metadata
+        $upd = $pdo->prepare('UPDATE download_requests SET status = ?, review_note = NULL, reviewed_by = NULL, reviewed_at = NULL WHERE id = ?');
+        $upd->execute([$newStatus, $requestId]);
+    } else {
+        $upd = $pdo->prepare('UPDATE download_requests SET status = ?, review_note = ?, reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP WHERE id = ?');
+        $upd->execute([$newStatus, $reviewNote !== '' ? $reviewNote : null, (int) $user['id'], $requestId]);
+    }
 
     log_audit((int) $user['id'], 'DOWNLOAD_REQUEST_' . strtoupper($newStatus), 'download_request', $requestId, $reviewNote);
     header('Location: ' . url('admin/index.php?section=' . $returnSection . '&notice=updated'));

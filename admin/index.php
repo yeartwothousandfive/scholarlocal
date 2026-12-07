@@ -4,6 +4,8 @@ declare(strict_types=1);
 require_once dirname(__DIR__) . '/includes/auth.php';
 require_once dirname(__DIR__) . '/includes/mailer.php';
 
+scholarlocal_send_no_cache_headers();
+
 $admin = require_admin();
 $isSuper = is_super_admin($admin);
 $pdo = get_db();
@@ -20,19 +22,23 @@ $notice = '';
 $noticeType = 'info';
 if (isset($_GET['notice'])) {
     $map = [
-        'updated'          => ['Download request status updated.', 'info'],
-        'saved'            => ['Research study saved and indexed for TF-IDF search.', 'info'],
-        'study_updated'    => ['Research study updated and re-indexed.', 'info'],
-        'status_updated'   => ['Study review status updated.', 'info'],
-        'deleted'          => ['Research study and attached file removed.', 'info'],
-        'idf_recalculated' => ['Global corpus TF-IDF vectors and IDF statistics recalculated.', 'info'],
+        'updated'            => ['Download request status updated.', 'info'],
+        'saved'              => ['Research study saved and indexed for TF-IDF search.', 'info'],
+        'study_updated'      => ['Research study updated and re-indexed.', 'info'],
+        'status_updated'     => ['Study review status updated.', 'info'],
+        'deleted'            => ['Research study and attached file removed.', 'info'],
+        'idf_recalculated'   => ['Global corpus TF-IDF vectors and IDF statistics recalculated.', 'info'],
         'user_updated'       => ['User account status updated.', 'info'],
         'user_deleted'       => ['User account permanently deleted from the database. They can now register again as a new user.', 'info'],
-        'user_delete_denied' => ['Cannot delete your own account or another super administrator.', 'error'],
-        'settings_updated' => ['System setting updated.', 'info'],
-        'invalid'          => ['Please complete all required fields.', 'error'],
-        'pdf_invalid'      => ['Uploaded file is not a valid PDF document.', 'error'],
-        'pdf_too_large'    => ['Uploaded PDF exceeds the 20 MB maximum file size.', 'error'],
+        'user_delete_denied' => ['Cannot delete your own account, a missing account, or another super administrator.', 'error'],
+        'user_delete_failed' => ['Could not delete the user account due to a database error. Please try again.', 'error'],
+        'user_action_denied' => ['Cannot modify your own account or another super administrator.', 'error'],
+        'settings_updated'   => ['System setting updated.', 'info'],
+        'csrf_invalid'       => ['Your session expired. Please try that action again.', 'error'],
+        'forbidden'          => ['Super administrator privileges are required for this action.', 'error'],
+        'invalid'            => ['Please complete all required fields.', 'error'],
+        'pdf_invalid'        => ['Uploaded file is not a valid PDF document.', 'error'],
+        'pdf_too_large'      => ['Uploaded PDF exceeds the 20 MB maximum file size.', 'error'],
     ];
     if (isset($map[(string) $_GET['notice']])) {
         [$notice, $noticeType] = $map[(string) $_GET['notice']];
@@ -40,72 +46,105 @@ if (isset($_GET['notice'])) {
 }
 
 // Handle Super Admin POST actions (user status toggle, permanent user deletion & system settings toggle)
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && $isSuper && verify_csrf($_POST['csrf_token'] ?? '')) {
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    if (!$isSuper) {
+        header('Location: ' . url('admin/index.php?section=overview&notice=forbidden'));
+        exit;
+    }
+    if (!verify_csrf($_POST['csrf_token'] ?? '')) {
+        header('Location: ' . url('admin/index.php?section=' . urlencode($section) . '&notice=csrf_invalid'));
+        exit;
+    }
+
     $postAction = (string) ($_POST['action'] ?? '');
 
     if ($postAction === 'toggle_user') {
         $targetUserId = (int) ($_POST['user_id'] ?? 0);
-        $newStatus = (string) ($_POST['account_status'] ?? 'active');
-        if ($targetUserId > 0 && $targetUserId !== (int) $admin['id'] && in_array($newStatus, ['active', 'suspended'], true)) {
-            if ($newStatus === 'active') {
-                // Activating a pending user also marks their email as admin-verified
-                $pdo->prepare('UPDATE users SET account_status = ?, email_verified = 1, verify_code_hash = NULL, verify_expires_at = NULL, verify_attempts = 0 WHERE id = ?')
-                    ->execute([$newStatus, $targetUserId]);
-            } else {
-                $pdo->prepare('UPDATE users SET account_status = ? WHERE id = ?')->execute([$newStatus, $targetUserId]);
-            }
-            log_audit((int) $admin['id'], 'USER_STATUS_' . strtoupper($newStatus), 'user', $targetUserId);
-            header('Location: ' . url('admin/index.php?section=users&notice=user_updated'));
+        $newStatus = (string) ($_POST['account_status'] ?? '');
+        if ($targetUserId <= 0 || $targetUserId === (int) $admin['id'] || !in_array($newStatus, ['active', 'suspended'], true)) {
+            header('Location: ' . url('admin/index.php?section=users&notice=user_action_denied'));
             exit;
         }
+
+        $uStmt = $pdo->prepare('SELECT id, role FROM users WHERE id = ? LIMIT 1');
+        $uStmt->execute([$targetUserId]);
+        $targetUser = $uStmt->fetch();
+
+        if (!$targetUser || $targetUser['role'] === 'super_admin') {
+            header('Location: ' . url('admin/index.php?section=users&notice=user_action_denied'));
+            exit;
+        }
+
+        if ($newStatus === 'active') {
+            // Activating a pending/suspended user also marks their email as admin-verified and clears OTP state
+            $pdo->prepare('UPDATE users SET account_status = ?, email_verified = 1, verify_code_hash = NULL, verify_expires_at = NULL, verify_sent_at = NULL, verify_attempts = 0 WHERE id = ?')
+                ->execute([$newStatus, $targetUserId]);
+        } else {
+            $pdo->prepare('UPDATE users SET account_status = ? WHERE id = ?')->execute([$newStatus, $targetUserId]);
+        }
+
+        log_audit((int) $admin['id'], 'USER_STATUS_' . strtoupper($newStatus), 'user', $targetUserId);
+        header('Location: ' . url('admin/index.php?section=users&notice=user_updated'));
+        exit;
     }
 
     if ($postAction === 'delete_user') {
         $targetUserId = (int) ($_POST['user_id'] ?? 0);
-        if ($targetUserId > 0 && $targetUserId !== (int) $admin['id']) {
-            $uStmt = $pdo->prepare('SELECT id, full_name, student_id, email, role FROM users WHERE id = ? LIMIT 1');
-            $uStmt->execute([$targetUserId]);
-            $targetUser = $uStmt->fetch();
-
-            if (!$targetUser || $targetUser['role'] === 'super_admin') {
-                header('Location: ' . url('admin/index.php?section=users&notice=user_delete_denied'));
-                exit;
-            }
-
-            $pdo->beginTransaction();
-            try {
-                // Remove dependent download requests and unlink authored/reviewed/audit records
-                $pdo->prepare('DELETE FROM download_requests WHERE user_id = ?')->execute([$targetUserId]);
-                $pdo->prepare('UPDATE studies SET created_by = NULL WHERE created_by = ?')->execute([$targetUserId]);
-                $pdo->prepare('UPDATE download_requests SET reviewed_by = NULL WHERE reviewed_by = ?')->execute([$targetUserId]);
-                $pdo->prepare('UPDATE audit_logs SET user_id = NULL WHERE user_id = ?')->execute([$targetUserId]);
-                // Permanently delete the user record (full_name, student_id, email, password_hash, verification tokens)
-                $pdo->prepare('DELETE FROM users WHERE id = ?')->execute([$targetUserId]);
-                $pdo->commit();
-            } catch (Throwable $ex) {
-                if ($pdo->inTransaction()) {
-                    $pdo->rollBack();
-                }
-                throw $ex;
-            }
-
-            log_audit(
-                (int) $admin['id'],
-                'USER_DELETED',
-                'user',
-                $targetUserId,
-                sprintf(
-                    'Deleted %s account: %s (%s, %s)',
-                    (string) $targetUser['role'],
-                    (string) $targetUser['full_name'],
-                    (string) $targetUser['email'],
-                    (string) $targetUser['student_id']
-                )
-            );
-            header('Location: ' . url('admin/index.php?section=users&notice=user_deleted'));
+        if ($targetUserId <= 0 || $targetUserId === (int) $admin['id']) {
+            header('Location: ' . url('admin/index.php?section=users&notice=user_delete_denied'));
             exit;
         }
-        header('Location: ' . url('admin/index.php?section=users&notice=user_delete_denied'));
+
+        $uStmt = $pdo->prepare('SELECT id, full_name, student_id, email, role FROM users WHERE id = ? LIMIT 1');
+        $uStmt->execute([$targetUserId]);
+        $targetUser = $uStmt->fetch();
+
+        if (!$targetUser || $targetUser['role'] === 'super_admin') {
+            header('Location: ' . url('admin/index.php?section=users&notice=user_delete_denied'));
+            exit;
+        }
+
+        $deletedRows = 0;
+        $pdo->beginTransaction();
+        try {
+            // Remove dependent download requests and unlink authored/reviewed/audit records
+            $pdo->prepare('DELETE FROM download_requests WHERE user_id = ?')->execute([$targetUserId]);
+            $pdo->prepare('UPDATE studies SET created_by = NULL WHERE created_by = ?')->execute([$targetUserId]);
+            $pdo->prepare('UPDATE download_requests SET reviewed_by = NULL WHERE reviewed_by = ?')->execute([$targetUserId]);
+            $pdo->prepare('UPDATE audit_logs SET user_id = NULL WHERE user_id = ?')->execute([$targetUserId]);
+            // Permanently delete the user record (full_name, student_id, email, password_hash, verification tokens)
+            $delStmt = $pdo->prepare('DELETE FROM users WHERE id = ?');
+            $delStmt->execute([$targetUserId]);
+            $deletedRows = $delStmt->rowCount();
+            $pdo->commit();
+        } catch (Throwable $ex) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            error_log('[ScholarLocal Delete User Error] ' . $ex->getMessage());
+            header('Location: ' . url('admin/index.php?section=users&notice=user_delete_failed'));
+            exit;
+        }
+
+        if ($deletedRows === 0) {
+            header('Location: ' . url('admin/index.php?section=users&notice=user_delete_failed'));
+            exit;
+        }
+
+        log_audit(
+            (int) $admin['id'],
+            'USER_DELETED',
+            'user',
+            $targetUserId,
+            sprintf(
+                'Deleted %s account: %s (%s, %s)',
+                (string) $targetUser['role'],
+                (string) $targetUser['full_name'],
+                (string) $targetUser['email'],
+                (string) $targetUser['student_id']
+            )
+        );
+        header('Location: ' . url('admin/index.php?section=users&notice=user_deleted'));
         exit;
     }
 
@@ -117,7 +156,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $isSuper && verify_csrf($_POST['csr
             header('Location: ' . url('admin/index.php?section=settings&notice=settings_updated'));
             exit;
         }
+        header('Location: ' . url('admin/index.php?section=settings&notice=invalid'));
+        exit;
     }
+
+    header('Location: ' . url('admin/index.php?section=' . urlencode($section) . '&notice=invalid'));
+    exit;
 }
 
 // Optional study edit mode in Repository tab
@@ -138,19 +182,37 @@ $approvedRequests = (int) $pdo->query("SELECT COUNT(*) FROM download_requests WH
 $deniedRequests = (int) $pdo->query("SELECT COUNT(*) FROM download_requests WHERE status = 'denied'")->fetchColumn();
 $activeUsers = (int) $pdo->query("SELECT COUNT(*) FROM users WHERE account_status = 'active'")->fetchColumn();
 
-$studies = $pdo->query('SELECT * FROM studies ORDER BY id DESC')->fetchAll();
-$requests = $pdo->query(
-    'SELECT dr.*, u.full_name, u.student_id, u.program FROM download_requests dr JOIN users u ON u.id = dr.user_id ORDER BY dr.id DESC'
-)->fetchAll();
-$usersList = $isSuper ? $pdo->query('SELECT id, full_name, student_id, program, email, role, account_status, email_verified, created_at FROM users ORDER BY id DESC')->fetchAll() : [];
-$settings = $isSuper ? $pdo->query('SELECT * FROM system_settings ORDER BY setting_key ASC')->fetchAll() : [];
+$studies = ($section === 'repository')
+    ? $pdo->query('SELECT * FROM studies ORDER BY id DESC')->fetchAll()
+    : [];
+$requests = ($section === 'overview' || $section === 'requests')
+    ? $pdo->query(
+        'SELECT dr.*, u.full_name, u.student_id, u.program FROM download_requests dr JOIN users u ON u.id = dr.user_id ORDER BY dr.id DESC'
+    )->fetchAll()
+    : [];
+$usersList = ($isSuper && $section === 'users')
+    ? $pdo->query('SELECT id, full_name, student_id, program, email, role, account_status, email_verified, created_at FROM users ORDER BY id DESC')->fetchAll()
+    : [];
+$pendingUsersCount = 0;
+$suspendedUsersCount = 0;
+foreach ($usersList as $ul) {
+    if ($ul['account_status'] === 'pending') {
+        $pendingUsersCount++;
+    } elseif ($ul['account_status'] === 'suspended') {
+        $suspendedUsersCount++;
+    }
+}
+$settings = ($isSuper && $section === 'settings')
+    ? $pdo->query('SELECT * FROM system_settings ORDER BY setting_key ASC')->fetchAll()
+    : [];
 $auditLogs = ($isSuper && $section === 'audit')
     ? $pdo->query(
         'SELECT a.*, u.full_name, u.email FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id ORDER BY a.id DESC LIMIT 100'
     )->fetchAll()
     : [];
 
-$smtpConfigured = is_mailer_configured();
+$mailTransport = get_mailer_transport();
+$smtpConfigured = $mailTransport !== 'none';
 
 $sectionTitles = [
     'overview'   => 'Overview',
@@ -173,7 +235,7 @@ $sectionTitles = [
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;500;600;700&family=Source+Serif+4:opsz,wght@8..60,600;8..60,700&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="<?= e(url('assets/css/style.css')) ?>">
+    <link rel="stylesheet" href="<?= e(url('assets/css/style.css?v=' . APP_VERSION)) ?>">
 </head>
 <body>
 <a class="skip-link" href="#main-content">Skip to main content</a>
@@ -357,11 +419,11 @@ $sectionTitles = [
                     </div>
                     <label class="full">
                         Study Title
-                        <input name="title" type="text" required value="<?= e($editStudy['title'] ?? '') ?>" placeholder="Full approved capstone or thesis title">
+                        <input name="title" type="text" maxlength="255" required value="<?= e($editStudy['title'] ?? '') ?>" placeholder="Full approved capstone or thesis title">
                     </label>
                     <label>
                         Authors
-                        <input name="authors" type="text" required value="<?= e($editStudy['authors'] ?? '') ?>" placeholder="Surname, First M., ...">
+                        <input name="authors" type="text" maxlength="255" required value="<?= e($editStudy['authors'] ?? '') ?>" placeholder="Surname, First M., ...">
                     </label>
                     <label>
                         Diploma Program
@@ -386,7 +448,7 @@ $sectionTitles = [
                     </label>
                     <label class="full">
                         Keywords (comma-separated)
-                        <input name="keywords" type="text" value="<?= e($editStudy['keywords'] ?? '') ?>" placeholder="TF-IDF, IoT, Machine Learning">
+                        <input name="keywords" type="text" maxlength="500" value="<?= e($editStudy['keywords'] ?? '') ?>" placeholder="TF-IDF, IoT, Machine Learning">
                     </label>
                     <label class="full">
                         Abstract
@@ -468,8 +530,13 @@ $sectionTitles = [
                 <div class="panel-heading">
                     <div>
                         <p class="eyebrow maroon">ACCOUNT DIRECTORY</p>
-                        <h2>Institute user &amp; staff accounts</h2>
+                        <h2>Institute user &amp; staff accounts (<?= count($usersList) ?>)</h2>
                     </div>
+                </div>
+                <div class="detail-summary">
+                    <article><strong><?= $activeUsers ?></strong><span>Active accounts</span></article>
+                    <article><strong><?= $pendingUsersCount ?></strong><span>Pending verification</span></article>
+                    <article><strong><?= $suspendedUsersCount ?></strong><span>Suspended</span></article>
                 </div>
                 <div class="admin-table-wrap">
                     <table>
@@ -498,7 +565,11 @@ $sectionTitles = [
                                     <td><span class="status <?= $isVerified ? 'approved' : 'pending' ?>"><?= $isVerified ? 'verified' : 'unverified' ?></span></td>
                                     <td><span class="status <?= e($u['account_status']) ?>"><?= e($u['account_status']) ?></span></td>
                                     <td>
-                                        <?php if ((int) $u['id'] !== (int) $admin['id']): ?>
+                                        <?php if ((int) $u['id'] === (int) $admin['id']): ?>
+                                            <span>Current</span>
+                                        <?php elseif ($u['role'] === 'super_admin'): ?>
+                                            <span>Protected</span>
+                                        <?php else: ?>
                                             <div class="request-actions">
                                                 <form method="post" action="<?= e(url('admin/index.php?section=users')) ?>">
                                                     <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
@@ -507,17 +578,13 @@ $sectionTitles = [
                                                     <input type="hidden" name="account_status" value="<?= $u['account_status'] === 'active' ? 'suspended' : 'active' ?>">
                                                     <button class="<?= $u['account_status'] === 'active' ? 'deny-action' : 'approve-action' ?>" type="submit"><?= $u['account_status'] === 'active' ? 'Suspend' : 'Activate' ?></button>
                                                 </form>
-                                                <?php if ($u['role'] !== 'super_admin'): ?>
-                                                    <form method="post" action="<?= e(url('admin/index.php?section=users')) ?>" data-confirm="Permanently delete <?= e($u['full_name']) ?> (<?= e($u['email']) ?>) from the database? Their name, email, student ID, password, and download requests will be removed so they can register again as new.">
-                                                        <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
-                                                        <input type="hidden" name="action" value="delete_user">
-                                                        <input type="hidden" name="user_id" value="<?= (int) $u['id'] ?>">
-                                                        <button class="deny-action" type="submit">Delete</button>
-                                                    </form>
-                                                <?php endif; ?>
+                                                <form method="post" action="<?= e(url('admin/index.php?section=users')) ?>" data-confirm="Permanently delete <?= e($u['full_name']) ?> (<?= e($u['email']) ?>) from the database? Their name, email, student ID, password, and download requests will be removed so they can register again as new.">
+                                                    <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
+                                                    <input type="hidden" name="action" value="delete_user">
+                                                    <input type="hidden" name="user_id" value="<?= (int) $u['id'] ?>">
+                                                    <button class="deny-action" type="submit">Delete</button>
+                                                </form>
                                             </div>
-                                        <?php else: ?>
-                                            <span>Current</span>
                                         <?php endif; ?>
                                     </td>
                                 </tr>
@@ -537,10 +604,12 @@ $sectionTitles = [
                     </div>
                 </div>
                 <div class="smtp-status-banner <?= $smtpConfigured ? 'ok' : 'warn' ?>" role="status">
-                    <?php if ($smtpConfigured): ?>
-                        <strong>SMTP Mail Service: Configured</strong> — 6-digit OTP email verification is ready for live registration.
+                    <?php if ($mailTransport === 'webhook'): ?>
+                        <strong>Email Delivery: Configured (Gmail HTTPS Webhook)</strong> — 6-digit OTP email verification is ready for live registration.
+                    <?php elseif ($mailTransport === 'smtp'): ?>
+                        <strong>Email Delivery: Configured (SMTP)</strong> — 6-digit OTP email verification is ready for live registration.
                     <?php else: ?>
-                        <strong>SMTP Mail Service: Not Configured</strong> — Set <code>MAIL_HOST</code>, <code>MAIL_PORT</code>, <code>MAIL_USERNAME</code>, <code>MAIL_PASSWORD</code>, and <code>MAIL_FROM_ADDRESS</code> in Render Environment Variables (or disable <em>Email Verification Required</em> below for testing).
+                        <strong>Email Delivery: Not Configured</strong> — Set <code>MAIL_WEBHOOK_URL</code> &amp; <code>MAIL_WEBHOOK_SECRET</code> (recommended on Render) or <code>MAIL_HOST</code>, <code>MAIL_PORT</code>, <code>MAIL_USERNAME</code>, <code>MAIL_PASSWORD</code>, and <code>MAIL_FROM_ADDRESS</code> in Environment Variables (or disable <em>Email Verification Required</em> below for testing).
                     <?php endif; ?>
                 </div>
                 <div class="settings-list">
@@ -612,6 +681,6 @@ $sectionTitles = [
         <?php endif; ?>
     </section>
 </main>
-<script src="<?= e(url('assets/js/app.js')) ?>" defer></script>
+<script src="<?= e(url('assets/js/app.js?v=' . APP_VERSION)) ?>" defer></script>
 </body>
 </html>

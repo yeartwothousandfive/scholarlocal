@@ -47,7 +47,9 @@ function enforce_rate_limit(string $action, int $maxRequests, int $windowSeconds
     $now = time();
     $sessionPart = session_id() !== '' ? session_id() : 'nosess';
     $userPart = $user ? 'u' . (int) $user['id'] : 'anon';
-    $ip = (string) ($_SERVER['REMOTE_ADDR'] ?? $_SERVER['HTTP_CF_CONNECTING_IP'] ?? '127.0.0.1');
+    $ip = function_exists('scholarlocal_client_ip')
+        ? scholarlocal_client_ip()
+        : (string) ($_SERVER['REMOTE_ADDR'] ?? '127.0.0.1');
     $bucketKey = hash('sha256', "{$action}|{$userPart}|{$sessionPart}|{$ip}");
 
     $exceeded = false;

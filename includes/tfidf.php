@@ -296,6 +296,7 @@ function tfidf_related_studies(array $studies, int|string $targetId, int $limit 
     usort($matches, static fn(array $a, array $b): int => $b['score'] <=> $a['score']);
     return array_slice($matches, 0, $limit);
 }
+
 /**
  * Compute raw normalized Term Frequency (TF) map for a token array.
  *
@@ -403,29 +404,43 @@ function tfidf_index_study(PDO $pdo, array $study): void
         : 'REPLACE INTO study_vectors (study_id, token_count, tf_json, updated_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)';
     $pdo->prepare($upsertVec)->execute([$sid, count($newTokens), json_encode($newTf, JSON_UNESCAPED_UNICODE)]);
 
-    // Incremental DF adjustment for changed tokens
-    foreach ($removed as $tok) {
-        $pdo->prepare('UPDATE corpus_idf SET df = CASE WHEN df > 0 THEN df - 1 ELSE 0 END WHERE token = ?')->execute([(string) $tok]);
-    }
-    $pdo->exec('DELETE FROM corpus_idf WHERE df <= 0');
-
     $selIdf = $pdo->prepare('SELECT df FROM corpus_idf WHERE token = ? LIMIT 1');
     $upsertIdf = DB_DRIVER === 'sqlite'
         ? 'INSERT OR REPLACE INTO corpus_idf (token, df, idf, updated_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)'
         : 'REPLACE INTO corpus_idf (token, df, idf, updated_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)';
     $updIdfStmt = $pdo->prepare($upsertIdf);
+    $delIdfStmt = $pdo->prepare('DELETE FROM corpus_idf WHERE token = ?');
 
+    // Incremental DF & IDF adjustment for removed tokens
+    foreach ($removed as $tok) {
+        $tokStr = (string) $tok;
+        $selIdf->execute([$tokStr]);
+        $cur = $selIdf->fetch();
+        if (!$cur) {
+            continue;
+        }
+        $newDf = (int) $cur['df'] - 1;
+        if ($newDf <= 0) {
+            $delIdfStmt->execute([$tokStr]);
+        } else {
+            $idfVal = log(($docCount + 1) / ($newDf + 1)) + 1.0;
+            $updIdfStmt->execute([$tokStr, $newDf, $idfVal]);
+        }
+    }
+
+    // Incremental DF & IDF adjustment for added tokens
     foreach ($added as $tok) {
-        $selIdf->execute([(string) $tok]);
+        $tokStr = (string) $tok;
+        $selIdf->execute([$tokStr]);
         $cur = $selIdf->fetch();
         $newDf = ($cur ? (int) $cur['df'] : 0) + 1;
         $idfVal = log(($docCount + 1) / ($newDf + 1)) + 1.0;
-        $updIdfStmt->execute([(string) $tok, $newDf, $idfVal]);
+        $updIdfStmt->execute([$tokStr, $newDf, $idfVal]);
     }
 }
 
 /**
- * Remove a study from the TF vector index and decrement affected global DF counts.
+ * Remove a study from the TF vector index and decrement/recalculate affected global DF & IDF values.
  */
 function tfidf_remove_study_index(PDO $pdo, int $studyId): void
 {
@@ -437,10 +452,27 @@ function tfidf_remove_study_index(PDO $pdo, int $studyId): void
     }
     $oldTokens = array_keys(json_decode((string) $row['tf_json'], true) ?: []);
     $pdo->prepare('DELETE FROM study_vectors WHERE study_id = ?')->execute([$studyId]);
+
+    $docCount = max(0, (int) $pdo->query("SELECT COUNT(*) FROM studies WHERE review_status = 'approved' AND id != " . (int) $studyId)->fetchColumn());
+    $selIdf = $pdo->prepare('SELECT df FROM corpus_idf WHERE token = ? LIMIT 1');
+    $updIdf = $pdo->prepare('UPDATE corpus_idf SET df = ?, idf = ?, updated_at = CURRENT_TIMESTAMP WHERE token = ?');
+    $delIdf = $pdo->prepare('DELETE FROM corpus_idf WHERE token = ?');
+
     foreach ($oldTokens as $tok) {
-        $pdo->prepare('UPDATE corpus_idf SET df = CASE WHEN df > 0 THEN df - 1 ELSE 0 END WHERE token = ?')->execute([(string) $tok]);
+        $tokStr = (string) $tok;
+        $selIdf->execute([$tokStr]);
+        $cur = $selIdf->fetch();
+        if (!$cur) {
+            continue;
+        }
+        $newDf = (int) $cur['df'] - 1;
+        if ($newDf <= 0) {
+            $delIdf->execute([$tokStr]);
+        } else {
+            $idfVal = log(($docCount + 1) / ($newDf + 1)) + 1.0;
+            $updIdf->execute([$newDf, $idfVal, $tokStr]);
+        }
     }
-    $pdo->exec('DELETE FROM corpus_idf WHERE df <= 0');
 }
 
 /**
@@ -466,9 +498,10 @@ function tfidf_rank_studies_indexed(PDO $pdo, string $query, ?array $candidateId
         return tfidf_rank_studies($filtered, $query, $all);
     }
 
-    // Seed precomputed index on first run if empty
+    // Seed precomputed index on first run if study_vectors or corpus_idf is empty
     $vecCount = (int) $pdo->query('SELECT COUNT(*) FROM study_vectors')->fetchColumn();
-    if ($vecCount === 0) {
+    $idfCount = (int) $pdo->query('SELECT COUNT(*) FROM corpus_idf')->fetchColumn();
+    if ($vecCount === 0 || $idfCount === 0) {
         $approvedCount = (int) $pdo->query("SELECT COUNT(*) FROM studies WHERE review_status = 'approved'")->fetchColumn();
         if ($approvedCount > 0) {
             tfidf_recalculate_corpus($pdo);

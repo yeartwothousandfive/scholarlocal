@@ -14,6 +14,50 @@ function scholarlocal_is_https(): bool
         || ((int) ($_SERVER['SERVER_PORT'] ?? 0) === 443);
 }
 
+/**
+ * Resolves the real client IP safely behind Render / Cloudflare reverse proxies.
+ */
+function scholarlocal_client_ip(): string
+{
+    $candidates = [];
+    if (!empty($_SERVER['HTTP_CF_CONNECTING_IP'])) {
+        $candidates[] = trim((string) $_SERVER['HTTP_CF_CONNECTING_IP']);
+    }
+    if (!empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
+        foreach (explode(',', (string) $_SERVER['HTTP_X_FORWARDED_FOR']) as $part) {
+            $trimmed = trim($part);
+            if ($trimmed !== '') {
+                $candidates[] = $trimmed;
+            }
+        }
+    }
+    if (!empty($_SERVER['REMOTE_ADDR'])) {
+        $candidates[] = trim((string) $_SERVER['REMOTE_ADDR']);
+    }
+
+    foreach ($candidates as $ip) {
+        if (filter_var($ip, FILTER_VALIDATE_IP) !== false) {
+            return substr($ip, 0, 45);
+        }
+    }
+
+    return '127.0.0.1';
+}
+
+/**
+ * Prevents browsers and reverse proxies from caching sensitive dynamic pages
+ * (admin dashboard, user management, login, verification, account).
+ */
+function scholarlocal_send_no_cache_headers(): void
+{
+    if (PHP_SAPI === 'cli' || headers_sent()) {
+        return;
+    }
+    header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+    header('Pragma: no-cache');
+    header('Expires: 0');
+}
+
 function scholarlocal_send_security_headers(): void
 {
     static $sent = false;

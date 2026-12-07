@@ -132,7 +132,7 @@ $pageTitle = ($query !== '' ? "Results for \"$query\" · " : 'Browse Studies · 
 $activeNav = 'browse';
 require __DIR__ . '/includes/header.php';
 ?>
-<main class="page-main">
+<main class="page-main" id="main-content">
     <section class="page-banner">
         <div class="content-wrap">
             <p class="eyebrow">PUP ITECH REPOSITORY</p>

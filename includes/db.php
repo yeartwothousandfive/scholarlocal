@@ -8,6 +8,12 @@ require_once dirname(__DIR__) . '/config/config.php';
  */
 function ensure_sqlite_migrations(PDO $pdo): void
 {
+    static $migrated = false;
+    if ($migrated) {
+        return;
+    }
+    $migrated = true;
+
     try {
         // 1. Studies table incremental columns
         $cols = $pdo->query("PRAGMA table_info('studies')")->fetchAll();
@@ -16,7 +22,7 @@ function ensure_sqlite_migrations(PDO $pdo): void
             $pdo->exec("ALTER TABLE studies ADD COLUMN extraction_method TEXT NOT NULL DEFAULT 'manual'");
         }
 
-        // 2. Users table PR 3 email verification columns
+        // 2. Users table email verification columns
         $userCols = $pdo->query("PRAGMA table_info('users')")->fetchAll();
         $userColNames = array_column($userCols, 'name');
         $addedEmailVerified = false;
@@ -77,8 +83,9 @@ function ensure_sqlite_migrations(PDO $pdo): void
 }
 
 /**
- * Ensures incremental schema additions (including PR 3 email verification columns)
- * exist on live MySQL / TiDB Cloud databases without requiring manual SQL execution.
+ * Ensures incremental schema additions (including email verification columns
+ * and auxiliary search/rate-limit tables) exist on live MySQL / TiDB Cloud databases
+ * without requiring manual SQL execution.
  */
 function ensure_mysql_migrations(PDO $pdo): void
 {
@@ -130,6 +137,35 @@ function ensure_mysql_migrations(PDO $pdo): void
         if (!empty($studyColNames) && !in_array('extraction_method', $studyColNames, true)) {
             $pdo->exec("ALTER TABLE `studies` ADD COLUMN `extraction_method` ENUM('digital','ocr','manual','none') NOT NULL DEFAULT 'manual' AFTER `extracted_text`");
         }
+
+        // Ensure auxiliary TF-IDF & rate-limit tables exist on older MySQL/TiDB deployments
+        $pdo->exec(
+            'CREATE TABLE IF NOT EXISTS `study_vectors` (
+                `study_id` INT UNSIGNED NOT NULL,
+                `token_count` INT UNSIGNED NOT NULL DEFAULT 0,
+                `tf_json` LONGTEXT NOT NULL,
+                `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (`study_id`),
+                CONSTRAINT `fk_vec_study` FOREIGN KEY (`study_id`) REFERENCES `studies` (`id`) ON DELETE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
+        );
+        $pdo->exec(
+            'CREATE TABLE IF NOT EXISTS `corpus_idf` (
+                `token` VARCHAR(128) NOT NULL,
+                `df` INT UNSIGNED NOT NULL DEFAULT 0,
+                `idf` DOUBLE NOT NULL DEFAULT 1.0,
+                `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (`token`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
+        );
+        $pdo->exec(
+            'CREATE TABLE IF NOT EXISTS `rate_limits` (
+                `bucket_key` VARCHAR(128) NOT NULL,
+                `hits` INT UNSIGNED NOT NULL DEFAULT 0,
+                `window_start` INT UNSIGNED NOT NULL,
+                PRIMARY KEY (`bucket_key`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
+        );
 
         // Ensure email_verification_required toggle exists in system_settings
         $pdo->exec(

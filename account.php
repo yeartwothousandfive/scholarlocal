@@ -3,6 +3,8 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/includes/auth.php';
 
+scholarlocal_send_no_cache_headers();
+
 $user = require_login('login.php?next=account.php');
 $pdo = get_db();
 

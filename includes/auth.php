@@ -66,7 +66,7 @@ function verify_csrf(?string $token): bool
     return hash_equals($_SESSION['csrf_token'], $token);
 }
 
-function current_user(): ?array
+function current_user(bool $refresh = false): ?array
 {
     if (empty($_SESSION['user_id'])) {
         return null;
@@ -74,7 +74,7 @@ function current_user(): ?array
 
     static $cached = false;
     static $user = null;
-    if ($cached) {
+    if ($cached && !$refresh) {
         return $user;
     }
 
@@ -141,15 +141,14 @@ function is_valid_pup_email(string $email): bool
     return false;
 }
 
-function log_audit(int $userId, string $action, string $targetType = '', ?int $targetId = null, string $details = ''): void
+function log_audit(?int $userId, string $action, string $targetType = '', ?int $targetId = null, string $details = ''): void
 {
     try {
         $pdo = get_db();
         $stmt = $pdo->prepare(
             'INSERT INTO audit_logs (user_id, action, target_type, target_id, details, ip_address) VALUES (?, ?, ?, ?, ?, ?)'
         );
-        $ip = (string) ($_SERVER['REMOTE_ADDR'] ?? $_SERVER['HTTP_CF_CONNECTING_IP'] ?? '127.0.0.1');
-        $ip = substr($ip, 0, 45);
+        $ip = scholarlocal_client_ip();
         $stmt->execute([$userId, substr($action, 0, 80), substr($targetType, 0, 40), $targetId, mb_substr($details, 0, 255), $ip]);
     } catch (Throwable $ex) {
         // Non-fatal audit logging

@@ -122,6 +122,15 @@ if (isset($_FILES['pdf_file']) && (int) ($_FILES['pdf_file']['error'] ?? UPLOAD_
     $uploadedTmpDest = $_FILES['pdf_file']['tmp_name'];
 }
 
+if (!in_array($extractionMethod, ['digital', 'ocr', 'manual', 'none'], true)) {
+    $extractionMethod = 'manual';
+}
+
+// Enforce DB schema column length limits (MySQL strict mode safe)
+$title = mb_substr($title, 0, 255);
+$authors = mb_substr($authors, 0, 255);
+$keywords = mb_substr($keywords, 0, 500);
+
 if ($program === '') {
     $program = 'DIT';
 }
@@ -141,18 +150,19 @@ if ($uploadedTmpDest !== null) {
     if (!is_dir(UPLOAD_DIR)) {
         mkdir(UPLOAD_DIR, 0755, true);
     }
-    if ($existing && !empty($existing['pdf_filename'])) {
-        $oldPath = UPLOAD_DIR . '/' . basename((string) $existing['pdf_filename']);
-        if (is_file($oldPath) && is_writable($oldPath)) {
-            @unlink($oldPath);
-        }
-    }
+    $oldPath = ($existing && !empty($existing['pdf_filename']))
+        ? UPLOAD_DIR . '/' . basename((string) $existing['pdf_filename'])
+        : null;
     $pdfFilename = $slug . '.pdf';
     $dest = UPLOAD_DIR . '/' . $pdfFilename;
     if (!move_uploaded_file($uploadedTmpDest, $dest)) {
         $editSuffix = $studyId > 0 ? '&edit=' . $studyId : '';
         header('Location: ' . url('admin/index.php?section=repository' . $editSuffix . '&notice=pdf_invalid'));
         exit;
+    }
+    // Remove previous file only after the new upload succeeds and only if filename changed
+    if ($oldPath !== null && $oldPath !== $dest && is_file($oldPath) && is_writable($oldPath)) {
+        @unlink($oldPath);
     }
     $fileStatus = 'available';
 }

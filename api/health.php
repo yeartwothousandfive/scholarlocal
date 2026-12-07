@@ -13,10 +13,12 @@ require_once dirname(__DIR__) . '/includes/mailer.php';
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store, max-age=0');
 
+$mailTransport = get_mailer_transport();
 $checks = [
-    'database'       => false,
-    'upload_storage' => is_dir(UPLOAD_DIR) && is_writable(UPLOAD_DIR),
-    'smtp_configured' => is_mailer_configured(),
+    'database'        => false,
+    'upload_storage'  => is_dir(UPLOAD_DIR) && is_writable(UPLOAD_DIR),
+    'smtp_configured' => $mailTransport !== 'none',
+    'mail_transport'  => $mailTransport,
 ];
 
 try {

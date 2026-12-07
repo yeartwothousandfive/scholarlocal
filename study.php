@@ -145,7 +145,7 @@ require __DIR__ . '/includes/header.php';
                     </div>
                 <?php endif; ?>
 
-                <?php if ($reqStatus): ?>
+                <?php if ($reqStatus && !is_admin($user)): ?>
                     <div class="download-request-message <?= e($reqStatus) ?>">
                         <div>
                             <strong>

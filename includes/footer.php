@@ -12,6 +12,6 @@ $extraScripts = $extraScripts ?? '';
     </footer>
 </div>
 <?= $extraScripts ?>
-<script src="<?= e(url('assets/js/app.js')) ?>" defer></script>
+<script src="<?= e(url('assets/js/app.js?v=' . APP_VERSION)) ?>" defer></script>
 </body>
 </html>

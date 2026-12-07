@@ -1,8 +1,8 @@
 /**
  * ScholarLocal Frontend Interactions
  * Handles automatic PDF/OCR metadata extraction in Admin, real PDF.js rendering
- * with canvas-baked dynamic watermarking, filter auto-submit, admin confirmations,
- * and anti-scraping / anti-screenshotting deterrents.
+ * with canvas-baked dynamic watermarking, filter auto-submit, accessible admin
+ * confirmation modals, and anti-scraping / anti-screenshotting deterrents.
  */
 document.addEventListener('DOMContentLoaded', () => {
   // 1. Auto-submit filter checkboxes and sort dropdown on browse.php
@@ -13,15 +13,78 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  // 2. Confirmation prompts for destructive forms (e.g. Delete Study in admin)
-  document.querySelectorAll('form[data-confirm]').forEach((form) => {
-    form.addEventListener('submit', (e) => {
-      const msg = form.getAttribute('data-confirm') || 'Are you sure?';
-      if (!window.confirm(msg)) {
-        e.preventDefault();
+  // 2. Accessible in-page confirmation modal for destructive forms (works in browsers & WebViews)
+  const confirmForms = document.querySelectorAll('form[data-confirm]');
+  if (confirmForms.length > 0) {
+    let pendingForm = null;
+    let backdrop = document.getElementById('slConfirmModal');
+
+    if (!backdrop) {
+      backdrop = document.createElement('div');
+      backdrop.id = 'slConfirmModal';
+      backdrop.className = 'sl-confirm-backdrop';
+      backdrop.hidden = true;
+      backdrop.setAttribute('role', 'dialog');
+      backdrop.setAttribute('aria-modal', 'true');
+      backdrop.setAttribute('aria-labelledby', 'slConfirmTitle');
+      backdrop.setAttribute('aria-describedby', 'slConfirmMessage');
+      backdrop.innerHTML =
+        '<div class="sl-confirm-dialog">' +
+          '<p class="eyebrow maroon">CONFIRM ACTION</p>' +
+          '<h3 id="slConfirmTitle">Are you sure?</h3>' +
+          '<p id="slConfirmMessage"></p>' +
+          '<div class="sl-confirm-actions">' +
+            '<button type="button" class="outline-button" id="slConfirmCancel">Cancel</button>' +
+            '<button type="button" class="sl-confirm-danger" id="slConfirmProceed">Confirm Delete</button>' +
+          '</div>' +
+        '</div>';
+      document.body.appendChild(backdrop);
+    }
+
+    const msgEl = document.getElementById('slConfirmMessage');
+    const cancelBtn = document.getElementById('slConfirmCancel');
+    const proceedBtn = document.getElementById('slConfirmProceed');
+
+    const closeModal = () => {
+      backdrop.hidden = true;
+      pendingForm = null;
+    };
+
+    cancelBtn?.addEventListener('click', closeModal);
+    backdrop.addEventListener('click', (ev) => {
+      if (ev.target === backdrop) {
+        closeModal();
       }
     });
-  });
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape' && !backdrop.hidden) {
+        closeModal();
+      }
+    });
+
+    proceedBtn?.addEventListener('click', () => {
+      if (!pendingForm) return;
+      const formToSubmit = pendingForm;
+      formToSubmit.dataset.confirmed = '1';
+      closeModal();
+      formToSubmit.submit();
+    });
+
+    confirmForms.forEach((form) => {
+      form.addEventListener('submit', (e) => {
+        if (form.dataset.confirmed === '1') {
+          return;
+        }
+        e.preventDefault();
+        pendingForm = form;
+        if (msgEl) {
+          msgEl.textContent = form.getAttribute('data-confirm') || 'Are you sure you want to proceed?';
+        }
+        backdrop.hidden = false;
+        proceedBtn?.focus();
+      });
+    });
+  }
 
   // 3. Admin Automatic PDF Text/OCR & Metadata Extraction
   const studyForm = document.getElementById('adminStudyForm');

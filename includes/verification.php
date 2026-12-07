@@ -9,11 +9,13 @@ const VERIFY_MAX_ATTEMPTS = 5;
 
 /**
  * Generates a 6-digit OTP code, persists its hash, and emails it to the user.
+ * Clears verify_sent_at on delivery failure so the user can retry immediately.
  */
 function send_verification_code(PDO $pdo, array $user): bool
 {
     $code = str_pad((string) random_int(0, 999999), 6, '0', STR_PAD_LEFT);
     $now = time();
+    $userId = (int) $user['id'];
 
     $pdo->prepare(
         'UPDATE users SET
@@ -26,30 +28,45 @@ function send_verification_code(PDO $pdo, array $user): bool
         password_hash($code, PASSWORD_BCRYPT),
         $now + VERIFY_CODE_TTL,
         $now,
-        (int) $user['id'],
+        $userId,
     ]);
 
-    return sendVerificationEmail(
+    $sent = send_verification_email(
         (string) $user['email'],
         (string) $user['full_name'],
         $code
     );
+
+    if (!$sent) {
+        // Do not lock the user in a 60s resend cooldown if delivery failed
+        $pdo->prepare('UPDATE users SET verify_sent_at = NULL WHERE id = ?')->execute([$userId]);
+    }
+
+    return $sent;
 }
 
 /**
  * Validates a submitted 6-digit OTP code.
- * Returns: 'ok', 'wrong', 'expired', or 'locked'.
+ * Returns: 'ok', 'wrong', 'expired', 'locked', or 'suspended'.
  */
 function check_verification_code(PDO $pdo, int $userId, string $code): string
 {
     $stmt = $pdo->prepare(
-        'SELECT verify_code_hash, verify_expires_at, verify_attempts
+        'SELECT account_status, verify_code_hash, verify_expires_at, verify_attempts
          FROM users WHERE id = ? LIMIT 1'
     );
     $stmt->execute([$userId]);
     $row = $stmt->fetch();
 
-    if (!$row || empty($row['verify_code_hash'])) {
+    if (!$row) {
+        return 'expired';
+    }
+
+    if ((string) ($row['account_status'] ?? '') === 'suspended') {
+        return 'suspended';
+    }
+
+    if (empty($row['verify_code_hash'])) {
         return 'expired';
     }
 
@@ -69,8 +86,8 @@ function check_verification_code(PDO $pdo, int $userId, string $code): string
         return 'wrong';
     }
 
-    // Activate the account only after successful email verification.
-    $pdo->prepare(
+    // Activate the account only if it has not been suspended by an administrator.
+    $upd = $pdo->prepare(
         "UPDATE users SET
             email_verified = 1,
             account_status = 'active',
@@ -78,8 +95,13 @@ function check_verification_code(PDO $pdo, int $userId, string $code): string
             verify_expires_at = NULL,
             verify_sent_at = NULL,
             verify_attempts = 0
-         WHERE id = ?"
-    )->execute([$userId]);
+         WHERE id = ? AND account_status != 'suspended'"
+    );
+    $upd->execute([$userId]);
+
+    if ($upd->rowCount() === 0) {
+        return 'suspended';
+    }
 
     return 'ok';
 }
