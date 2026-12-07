@@ -26,7 +26,9 @@ if (isset($_GET['notice'])) {
         'status_updated'   => ['Study review status updated.', 'info'],
         'deleted'          => ['Research study and attached file removed.', 'info'],
         'idf_recalculated' => ['Global corpus TF-IDF vectors and IDF statistics recalculated.', 'info'],
-        'user_updated'     => ['User account status updated.', 'info'],
+        'user_updated'       => ['User account status updated.', 'info'],
+        'user_deleted'       => ['User account permanently deleted from the database. They can now register again as a new user.', 'info'],
+        'user_delete_denied' => ['Cannot delete your own account or another super administrator.', 'error'],
         'settings_updated' => ['System setting updated.', 'info'],
         'invalid'          => ['Please complete all required fields.', 'error'],
         'pdf_invalid'      => ['Uploaded file is not a valid PDF document.', 'error'],
@@ -37,7 +39,7 @@ if (isset($_GET['notice'])) {
     }
 }
 
-// Handle Super Admin POST actions (user status toggle & system settings toggle)
+// Handle Super Admin POST actions (user status toggle, permanent user deletion & system settings toggle)
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && $isSuper && verify_csrf($_POST['csrf_token'] ?? '')) {
     $postAction = (string) ($_POST['action'] ?? '');
 
@@ -56,6 +58,55 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $isSuper && verify_csrf($_POST['csr
             header('Location: ' . url('admin/index.php?section=users&notice=user_updated'));
             exit;
         }
+    }
+
+    if ($postAction === 'delete_user') {
+        $targetUserId = (int) ($_POST['user_id'] ?? 0);
+        if ($targetUserId > 0 && $targetUserId !== (int) $admin['id']) {
+            $uStmt = $pdo->prepare('SELECT id, full_name, student_id, email, role FROM users WHERE id = ? LIMIT 1');
+            $uStmt->execute([$targetUserId]);
+            $targetUser = $uStmt->fetch();
+
+            if (!$targetUser || $targetUser['role'] === 'super_admin') {
+                header('Location: ' . url('admin/index.php?section=users&notice=user_delete_denied'));
+                exit;
+            }
+
+            $pdo->beginTransaction();
+            try {
+                // Remove dependent download requests and unlink authored/reviewed/audit records
+                $pdo->prepare('DELETE FROM download_requests WHERE user_id = ?')->execute([$targetUserId]);
+                $pdo->prepare('UPDATE studies SET created_by = NULL WHERE created_by = ?')->execute([$targetUserId]);
+                $pdo->prepare('UPDATE download_requests SET reviewed_by = NULL WHERE reviewed_by = ?')->execute([$targetUserId]);
+                $pdo->prepare('UPDATE audit_logs SET user_id = NULL WHERE user_id = ?')->execute([$targetUserId]);
+                // Permanently delete the user record (full_name, student_id, email, password_hash, verification tokens)
+                $pdo->prepare('DELETE FROM users WHERE id = ?')->execute([$targetUserId]);
+                $pdo->commit();
+            } catch (Throwable $ex) {
+                if ($pdo->inTransaction()) {
+                    $pdo->rollBack();
+                }
+                throw $ex;
+            }
+
+            log_audit(
+                (int) $admin['id'],
+                'USER_DELETED',
+                'user',
+                $targetUserId,
+                sprintf(
+                    'Deleted %s account: %s (%s, %s)',
+                    (string) $targetUser['role'],
+                    (string) $targetUser['full_name'],
+                    (string) $targetUser['email'],
+                    (string) $targetUser['student_id']
+                )
+            );
+            header('Location: ' . url('admin/index.php?section=users&notice=user_deleted'));
+            exit;
+        }
+        header('Location: ' . url('admin/index.php?section=users&notice=user_delete_denied'));
+        exit;
     }
 
     if ($postAction === 'toggle_setting') {
@@ -448,13 +499,23 @@ $sectionTitles = [
                                     <td><span class="status <?= e($u['account_status']) ?>"><?= e($u['account_status']) ?></span></td>
                                     <td>
                                         <?php if ((int) $u['id'] !== (int) $admin['id']): ?>
-                                            <form method="post" action="<?= e(url('admin/index.php?section=users')) ?>">
-                                                <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
-                                                <input type="hidden" name="action" value="toggle_user">
-                                                <input type="hidden" name="user_id" value="<?= (int) $u['id'] ?>">
-                                                <input type="hidden" name="account_status" value="<?= $u['account_status'] === 'active' ? 'suspended' : 'active' ?>">
-                                                <button class="<?= $u['account_status'] === 'active' ? 'deny-action' : 'approve-action' ?>" type="submit"><?= $u['account_status'] === 'active' ? 'Suspend' : 'Activate' ?></button>
-                                            </form>
+                                            <div class="request-actions">
+                                                <form method="post" action="<?= e(url('admin/index.php?section=users')) ?>">
+                                                    <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
+                                                    <input type="hidden" name="action" value="toggle_user">
+                                                    <input type="hidden" name="user_id" value="<?= (int) $u['id'] ?>">
+                                                    <input type="hidden" name="account_status" value="<?= $u['account_status'] === 'active' ? 'suspended' : 'active' ?>">
+                                                    <button class="<?= $u['account_status'] === 'active' ? 'deny-action' : 'approve-action' ?>" type="submit"><?= $u['account_status'] === 'active' ? 'Suspend' : 'Activate' ?></button>
+                                                </form>
+                                                <?php if ($u['role'] !== 'super_admin'): ?>
+                                                    <form method="post" action="<?= e(url('admin/index.php?section=users')) ?>" data-confirm="Permanently delete <?= e($u['full_name']) ?> (<?= e($u['email']) ?>) from the database? Their name, email, student ID, password, and download requests will be removed so they can register again as new.">
+                                                        <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
+                                                        <input type="hidden" name="action" value="delete_user">
+                                                        <input type="hidden" name="user_id" value="<?= (int) $u['id'] ?>">
+                                                        <button class="deny-action" type="submit">Delete</button>
+                                                    </form>
+                                                <?php endif; ?>
+                                            </div>
                                         <?php else: ?>
                                             <span>Current</span>
                                         <?php endif; ?>
