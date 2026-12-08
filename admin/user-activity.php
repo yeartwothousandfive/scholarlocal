@@ -20,7 +20,8 @@ if ($targetUserId <= 0) {
 
 $uStmt = $pdo->prepare(
     'SELECT id, first_name, middle_name, last_name, full_name, student_id, program, email,
-            secondary_email, secondary_email_verified, role, account_status, email_verified, created_at
+            secondary_email, secondary_email_verified, role, account_status, email_verified,
+            anomaly_ignored_before_id, anomaly_ignored_at, created_at
      FROM users WHERE id = ? LIMIT 1'
 );
 $uStmt->execute([$targetUserId]);
@@ -46,6 +47,8 @@ if (isset($_GET['notice'])) {
         'profile_conflict'   => ['Cannot update profile: that institutional email or Student/Employee ID is already used by another account.', 'error'],
         'profile_invalid'    => ['Please complete all required profile fields with a valid PUP institutional email.', 'error'],
         'action_denied'      => ['You cannot perform this action on your own account or another Super Admin.', 'error'],
+        'reports_ignored'    => ['Current unusual activity reports have been ignored and cleared for this account.', 'info'],
+        'reports_reset'      => ['Ignored anomaly report filter cleared. All recent logs are now being evaluated.', 'info'],
         'delete_failed'      => ['Could not delete the user account due to a database error. Please try again.', 'error'],
         'csrf_invalid'       => ['Your session expired. Please try again.', 'error'],
         'invalid'            => ['Invalid request parameters.', 'error'],
@@ -62,6 +65,44 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 
     $postAction = (string) ($_POST['action'] ?? '');
+
+    if ($postAction === 'ignore_reports') {
+        $maxStmt = $pdo->prepare(
+            "SELECT COALESCE(MAX(id), 0) FROM audit_logs WHERE user_id = ? OR (target_type = 'user' AND target_id = ?)"
+        );
+        $maxStmt->execute([$targetUserId, $targetUserId]);
+        $maxLogId = (int) $maxStmt->fetchColumn();
+
+        $pdo->prepare(
+            'UPDATE users SET anomaly_ignored_before_id = ?, anomaly_ignored_at = CURRENT_TIMESTAMP WHERE id = ?'
+        )->execute([$maxLogId, $targetUserId]);
+
+        log_audit(
+            (int) $admin['id'],
+            'ANOMALY_REPORTS_IGNORED',
+            'user',
+            $targetUserId,
+            sprintf('Dismissed unusual activity reports up to audit log #%d for %s', $maxLogId, (string) $targetUser['full_name'])
+        );
+        header('Location: ' . url('admin/user-activity.php?id=' . $targetUserId . '&notice=reports_ignored'));
+        exit;
+    }
+
+    if ($postAction === 'reset_ignored_reports') {
+        $pdo->prepare(
+            'UPDATE users SET anomaly_ignored_before_id = 0, anomaly_ignored_at = NULL WHERE id = ?'
+        )->execute([$targetUserId]);
+
+        log_audit(
+            (int) $admin['id'],
+            'ANOMALY_REPORTS_RESET',
+            'user',
+            $targetUserId,
+            sprintf('Re-enabled evaluation of previously ignored anomaly reports for %s', (string) $targetUser['full_name'])
+        );
+        header('Location: ' . url('admin/user-activity.php?id=' . $targetUserId . '&notice=reports_reset'));
+        exit;
+    }
 
     if ($postAction === 'edit_profile') {
         $newFirst = trim((string) ($_POST['first_name'] ?? ''));
@@ -242,9 +283,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 }
 
 $pendingRequests = (int) $pdo->query("SELECT COUNT(*) FROM download_requests WHERE status = 'pending'")->fetchColumn();
+$ignoredBeforeId = (int) ($targetUser['anomaly_ignored_before_id'] ?? 0);
+$ignoredAt = (string) ($targetUser['anomaly_ignored_at'] ?? '');
 $activityLogs = fetch_user_activity_logs($pdo, $targetUserId, 120);
-scholarlocal_enrich_log_locations($pdo, $activityLogs, 5);
-$anomalyReport = analyze_user_unusual_activity($activityLogs);
+scholarlocal_enrich_log_locations($pdo, $activityLogs, 8);
+$anomalyReport = analyze_user_unusual_activity($activityLogs, $targetUserId, $ignoredBeforeId);
 
 $rcStmt = $pdo->prepare(
     'SELECT r.*, a.full_name AS actor_name
@@ -390,10 +433,32 @@ $riskLabel = match ($riskLevel) {
             <div class="anomaly-box anomaly-<?= e($riskLevel) ?>">
                 <div class="anomaly-box-head">
                     <strong>Unusual Activity Detection</strong>
-                    <span>Risk Score: <?= (int) $anomalyReport['score'] ?>/100</span>
+                    <div class="anomaly-box-actions">
+                        <span>Risk Score: <?= (int) $anomalyReport['score'] ?>/100</span>
+                        <?php if (!empty($anomalyReport['alerts'])): ?>
+                            <form method="post" action="<?= e(url('admin/user-activity.php?id=' . $targetUserId)) ?>" data-confirm="Ignore and clear all current unusual activity alerts for <?= e($targetUser['full_name']) ?>? New suspicious activity after this point will still be flagged automatically." data-confirm-title="Ignore Unusual Activity Reports" data-confirm-label="Ignore Reports">
+                                <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
+                                <input type="hidden" name="action" value="ignore_reports">
+                                <input type="hidden" name="user_id" value="<?= $targetUserId ?>">
+                                <button type="submit" class="ignore-reports-btn">Ignore Reports</button>
+                            </form>
+                        <?php elseif ($ignoredBeforeId > 0): ?>
+                            <form method="post" action="<?= e(url('admin/user-activity.php?id=' . $targetUserId)) ?>">
+                                <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
+                                <input type="hidden" name="action" value="reset_ignored_reports">
+                                <input type="hidden" name="user_id" value="<?= $targetUserId ?>">
+                                <button type="submit" class="reevaluate-reports-btn">Re-evaluate Logs</button>
+                            </form>
+                        <?php endif; ?>
+                    </div>
                 </div>
                 <?php if (empty($anomalyReport['alerts'])): ?>
                     <p>No unusual login patterns, rapid IP switches, brute-force attempts, or abnormal PDF scraping detected for this account.</p>
+                    <?php if ($ignoredBeforeId > 0): ?>
+                        <p class="anomaly-dismissed-note">
+                            Prior anomaly alerts were ignored<?= $ignoredAt !== '' ? ' on ' . e(date('M j, Y g:i A', strtotime($ignoredAt))) : '' ?>. Any new suspicious activity will still trigger alerts automatically.
+                        </p>
+                    <?php endif; ?>
                 <?php else: ?>
                     <ul class="anomaly-alert-list">
                         <?php foreach ($anomalyReport['alerts'] as $alert): ?>

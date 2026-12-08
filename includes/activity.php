@@ -81,9 +81,10 @@ function scholarlocal_geo_http_get(string $url): ?array
             curl_setopt_array($ch, [
                 CURLOPT_RETURNTRANSFER => true,
                 CURLOPT_FOLLOWLOCATION => true,
-                CURLOPT_CONNECTTIMEOUT_MS => 1200,
-                CURLOPT_TIMEOUT_MS     => 1800,
+                CURLOPT_CONNECTTIMEOUT_MS => 2000,
+                CURLOPT_TIMEOUT_MS     => 3200,
                 CURLOPT_USERAGENT      => 'ScholarLocal/1.3 (PUP-ITECH)',
+                CURLOPT_HTTPHEADER     => ['Accept: application/json'],
                 CURLOPT_SSL_VERIFYPEER => true,
             ]);
             $raw = @curl_exec($ch);
@@ -99,7 +100,7 @@ function scholarlocal_geo_http_get(string $url): ?array
         $ctx = stream_context_create([
             'http' => [
                 'method'  => 'GET',
-                'timeout' => 1.8,
+                'timeout' => 3.0,
                 'header'  => "User-Agent: ScholarLocal/1.3 (PUP-ITECH)\r\nAccept: application/json\r\n",
             ],
         ]);
@@ -155,7 +156,32 @@ function scholarlocal_format_city_province(string $city, string $province, strin
 }
 
 /**
+ * Returns true if a stored location is missing City/Province (e.g., empty, "Unknown",
+ * "External Network", a 2-letter ISO country code like "PH", or a country-only name).
+ */
+function scholarlocal_is_incomplete_location(string $location): bool
+{
+    $loc = trim($location);
+    if ($loc === '' || in_array($loc, ['Unknown', 'External Network'], true)) {
+        return true;
+    }
+    if (in_array($loc, ['Localhost (Loopback)', 'Private / Campus LAN'], true)) {
+        return false;
+    }
+    // 2- or 3-letter ISO country code (e.g. "PH", "US", "SG")
+    if (preg_match('/^[A-Za-z]{2,3}$/', $loc)) {
+        return true;
+    }
+    // Single-part value with no comma (country-only like "Philippines")
+    if (!str_contains($loc, ',')) {
+        return true;
+    }
+    return false;
+}
+
+/**
  * Looks up approximate "City, Province" for a public IP address with DB caching (7-day TTL).
+ * Queries multiple free HTTPS/HTTP geolocation providers until City & Province are resolved.
  */
 function scholarlocal_lookup_ip_geo(string $ip): string
 {
@@ -170,7 +196,7 @@ function scholarlocal_lookup_ip_geo(string $ip): string
         return 'External Network';
     }
 
-    // 1. Check DB cache (ip_geo_cache)
+    // 1. Check DB cache (ip_geo_cache) — skip incomplete/country-only cached entries
     $pdo = null;
     try {
         if (function_exists('get_db')) {
@@ -179,9 +205,10 @@ function scholarlocal_lookup_ip_geo(string $ip): string
             $stmt->execute([$ip]);
             $cached = $stmt->fetch();
             if ($cached && !empty($cached['location'])) {
+                $cachedLoc = (string) $cached['location'];
                 $age = time() - (strtotime((string) $cached['updated_at']) ?: 0);
-                if ($age < 86400 * 7) {
-                    $memCache[$ip] = (string) $cached['location'];
+                if ($age < 86400 * 7 && !scholarlocal_is_incomplete_location($cachedLoc)) {
+                    $memCache[$ip] = $cachedLoc;
                     return $memCache[$ip];
                 }
             }
@@ -190,55 +217,99 @@ function scholarlocal_lookup_ip_geo(string $ip): string
         // Cache table unavailable; proceed gracefully
     }
 
-    // 2. Query free, keyless HTTPS geolocation providers (fast timeout)
+    // 2. Query geolocation providers until a full "City, Province" is resolved
     $resolved = '';
+    $fallbackLoc = '';
     $encodedIp = rawurlencode($ip);
+
+    $acceptCandidate = static function (string $cand) use (&$resolved, &$fallbackLoc): bool {
+        if ($cand === '') {
+            return false;
+        }
+        if (!scholarlocal_is_incomplete_location($cand)) {
+            $resolved = $cand;
+            return true;
+        }
+        if ($fallbackLoc === '') {
+            $fallbackLoc = $cand;
+        }
+        return false;
+    };
 
     // Optional ipinfo.io token if configured on Render
     $ipinfoToken = trim((string) getenv('IPINFO_TOKEN'));
     if ($ipinfoToken !== '') {
         $data = scholarlocal_geo_http_get("https://ipinfo.io/{$encodedIp}?token=" . rawurlencode($ipinfoToken));
         if (is_array($data) && empty($data['bogon'])) {
-            $resolved = scholarlocal_format_city_province(
+            $cand = scholarlocal_format_city_province(
                 (string) ($data['city'] ?? ''),
                 (string) ($data['region'] ?? ''),
                 (string) ($data['country'] ?? '')
             );
+            $acceptCandidate($cand);
         }
     }
 
-    // Primary free HTTPS provider: ipwho.is (returns city + region/province)
+    // Provider 1: ipwho.is (HTTPS, keyless, returns city + region/province)
     if ($resolved === '') {
         $data = scholarlocal_geo_http_get("https://ipwho.is/{$encodedIp}");
         if (is_array($data) && !empty($data['success'])) {
-            $resolved = scholarlocal_format_city_province(
+            $cand = scholarlocal_format_city_province(
                 (string) ($data['city'] ?? ''),
                 (string) ($data['region'] ?? ''),
                 (string) ($data['country'] ?? '')
             );
+            $acceptCandidate($cand);
         }
     }
 
-    // Fallback provider: ip-api.com (returns city + regionName)
+    // Provider 2: ip-api.com (keyless, returns city + regionName)
     if ($resolved === '') {
         $data = scholarlocal_geo_http_get("http://ip-api.com/json/{$encodedIp}?fields=status,city,regionName,country");
         if (is_array($data) && ($data['status'] ?? '') === 'success') {
-            $resolved = scholarlocal_format_city_province(
+            $cand = scholarlocal_format_city_province(
                 (string) ($data['city'] ?? ''),
                 (string) ($data['regionName'] ?? ''),
                 (string) ($data['country'] ?? '')
             );
+            $acceptCandidate($cand);
+        }
+    }
+
+    // Provider 3: get.geojs.io (HTTPS, keyless, returns city + region)
+    if ($resolved === '') {
+        $data = scholarlocal_geo_http_get("https://get.geojs.io/v1/ip/geo/{$encodedIp}.json");
+        if (is_array($data) && (!empty($data['city']) || !empty($data['region']))) {
+            $cand = scholarlocal_format_city_province(
+                (string) ($data['city'] ?? ''),
+                (string) ($data['region'] ?? ''),
+                (string) ($data['country'] ?? '')
+            );
+            $acceptCandidate($cand);
+        }
+    }
+
+    // Provider 4: ipapi.co (HTTPS, keyless fallback)
+    if ($resolved === '') {
+        $data = scholarlocal_geo_http_get("https://ipapi.co/{$encodedIp}/json/");
+        if (is_array($data) && empty($data['error'])) {
+            $cand = scholarlocal_format_city_province(
+                (string) ($data['city'] ?? ''),
+                (string) ($data['region'] ?? ''),
+                (string) ($data['country_name'] ?? ($data['country'] ?? ''))
+            );
+            $acceptCandidate($cand);
         }
     }
 
     if ($resolved === '') {
-        $resolved = 'External Network';
+        $resolved = $fallbackLoc !== '' ? $fallbackLoc : 'External Network';
     }
 
     $memCache[$ip] = $resolved;
 
-    // 3. Persist resolved location in DB cache
-    if ($pdo instanceof PDO && $resolved !== 'External Network') {
+    // 3. Persist resolved "City, Province" in DB cache (avoid caching country-only values)
+    if ($pdo instanceof PDO && !scholarlocal_is_incomplete_location($resolved)) {
         try {
             $sql = DB_DRIVER === 'sqlite'
                 ? 'INSERT OR REPLACE INTO ip_geo_cache (ip_address, location, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)'
@@ -254,11 +325,14 @@ function scholarlocal_lookup_ip_geo(string $ip): string
 
 /**
  * Resolves an approximate "City, Province" location string from reverse-proxy geolocation
- * headers (Cloudflare, Vercel, CloudFront) or cached IP geolocation lookup.
+ * headers (only when City & Province/Region are present) or cached IP geolocation lookup.
+ * Prevents Cloudflare's country-only CF-IPCountry header from shadowing City, Province lookup.
  */
 function scholarlocal_resolve_location(?string $ip = null, bool $allowRemoteLookup = true): string
 {
     $ip = trim((string) ($ip ?? (function_exists('scholarlocal_client_ip') ? scholarlocal_client_ip() : '127.0.0.1')));
+
+    $headerFallbackCountry = '';
 
     // Check reverse-proxy geolocation headers first (zero latency, only when resolving current request IP)
     $currentIp = function_exists('scholarlocal_client_ip') ? scholarlocal_client_ip() : '127.0.0.1';
@@ -286,10 +360,15 @@ function scholarlocal_resolve_location(?string $ip = null, bool $allowRemoteLook
             ?? ''
         ));
 
-        $headerLoc = scholarlocal_format_city_province($city, $region, $country);
-        if ($headerLoc !== '') {
-            return $headerLoc;
+        // Only short-circuit when reverse-proxy headers actually supply City + Region/Province
+        if ($city !== '' && $region !== '') {
+            $headerLoc = scholarlocal_format_city_province($city, $region, $country);
+            if ($headerLoc !== '' && !scholarlocal_is_incomplete_location($headerLoc)) {
+                return $headerLoc;
+            }
         }
+        // Keep country/partial header strictly as a last-resort fallback if remote IP geo fails
+        $headerFallbackCountry = scholarlocal_format_city_province($city, $region, $country);
     }
 
     if ($ip === '127.0.0.1' || $ip === '::1') {
@@ -304,28 +383,32 @@ function scholarlocal_resolve_location(?string $ip = null, bool $allowRemoteLook
     }
 
     if ($allowRemoteLookup && filter_var($ip, FILTER_VALIDATE_IP) !== false) {
-        return scholarlocal_lookup_ip_geo($ip);
+        $geo = scholarlocal_lookup_ip_geo($ip);
+        if ($geo !== '' && $geo !== 'External Network') {
+            return $geo;
+        }
     }
 
-    return 'External Network';
+    return $headerFallbackCountry !== '' ? $headerFallbackCountry : 'External Network';
 }
 
 /**
- * Enriches legacy audit_logs rows that still have "External Network" or "Unknown"
- * for public IPs (capped per request to stay fast) and persists the resolved City, Province.
+ * Enriches legacy or country-only audit_logs rows (e.g., "PH", "Philippines", "External Network",
+ * "Unknown") for public IPs (capped per request to stay fast) and persists the resolved City, Province.
  *
  * @param array<int, array<string, mixed>> $logs
  */
-function scholarlocal_enrich_log_locations(PDO $pdo, array &$logs, int $maxRemoteLookups = 5): void
+function scholarlocal_enrich_log_locations(PDO $pdo, array &$logs, int $maxRemoteLookups = 8): void
 {
     $lookups = 0;
     $resolvedByIp = [];
+    $updatedPairs = [];
     $updStmt = null;
 
     foreach ($logs as &$log) {
         $loc = trim((string) ($log['location'] ?? ''));
         $ip = trim((string) ($log['ip_address'] ?? ''));
-        if ($ip === '' || !in_array($loc, ['', 'Unknown', 'External Network'], true)) {
+        if ($ip === '' || !scholarlocal_is_incomplete_location($loc)) {
             continue;
         }
         if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
@@ -341,15 +424,19 @@ function scholarlocal_enrich_log_locations(PDO $pdo, array &$logs, int $maxRemot
         }
 
         $newLoc = $resolvedByIp[$ip];
-        if ($newLoc !== '' && $newLoc !== 'External Network') {
+        if ($newLoc !== '' && $newLoc !== 'External Network' && !scholarlocal_is_incomplete_location($newLoc)) {
             $log['location'] = $newLoc;
-            try {
-                if ($updStmt === null) {
-                    $updStmt = $pdo->prepare("UPDATE audit_logs SET location = ? WHERE ip_address = ? AND location IN ('', 'Unknown', 'External Network')");
+            $pairKey = $ip . '|' . $loc;
+            if (!isset($updatedPairs[$pairKey])) {
+                $updatedPairs[$pairKey] = true;
+                try {
+                    if ($updStmt === null) {
+                        $updStmt = $pdo->prepare('UPDATE audit_logs SET location = ? WHERE ip_address = ? AND location = ?');
+                    }
+                    $updStmt->execute([$newLoc, $ip, $loc]);
+                } catch (Throwable $ex) {
+                    // Non-fatal backfill
                 }
-                $updStmt->execute([$newLoc, $ip]);
-            } catch (Throwable $ex) {
-                // Non-fatal backfill
             }
         }
     }
@@ -367,20 +454,39 @@ function scholarlocal_enrich_log_locations(PDO $pdo, array &$logs, int $maxRemot
  *   flagged_log_ids: array<int, string>
  * }
  */
-function analyze_user_unusual_activity(array $logs): array
+function analyze_user_unusual_activity(array $logs, int $targetUserId = 0, int $ignoredBeforeId = 0): array
 {
     $alerts = [];
     $flaggedLogIds = [];
     $score = 0;
+    $ignoredCount = 0;
 
-    if (empty($logs)) {
+    // Exclude admin-initiated actions targeting this user (their IP/location belongs to the admin, not the user)
+    // and exclude events at or before the Super Admin's "Ignore Reports" watermark.
+    $filteredLogs = [];
+    foreach ($logs as $log) {
+        $id = (int) ($log['id'] ?? 0);
+        $logUserId = (int) ($log['user_id'] ?? 0);
+        if ($targetUserId > 0 && $logUserId > 0 && $logUserId !== $targetUserId) {
+            continue;
+        }
+        if ($ignoredBeforeId > 0 && $id > 0 && $id <= $ignoredBeforeId) {
+            $ignoredCount++;
+            continue;
+        }
+        $filteredLogs[] = $log;
+    }
+
+    if (empty($filteredLogs)) {
         return [
             'risk_level'      => 'normal',
             'score'           => 0,
             'alerts'          => [],
             'flagged_log_ids' => [],
+            'ignored_count'   => $ignoredCount,
         ];
     }
+    $logs = $filteredLogs;
 
     $now = time();
     $last24h = $now - 86400;
@@ -581,6 +687,7 @@ function analyze_user_unusual_activity(array $logs): array
         'score'           => min(100, $score),
         'alerts'          => $alerts,
         'flagged_log_ids' => $flaggedLogIds,
+        'ignored_count'   => $ignoredCount,
     ];
 }
 
@@ -644,8 +751,19 @@ function batch_user_risk_summaries(PDO $pdo, array $userIds): array
         }
     }
 
+    $ignoredMap = [];
+    try {
+        $ignStmt = $pdo->prepare("SELECT id, anomaly_ignored_before_id FROM users WHERE id IN ({$placeholders})");
+        $ignStmt->execute(array_values($userIds));
+        foreach ($ignStmt->fetchAll() as $iRow) {
+            $ignoredMap[(int) $iRow['id']] = (int) ($iRow['anomaly_ignored_before_id'] ?? 0);
+        }
+    } catch (Throwable $ex) {
+        // Column not migrated yet; default to 0
+    }
+
     foreach ($grouped as $uid => $userLogs) {
-        $analysis = analyze_user_unusual_activity($userLogs);
+        $analysis = analyze_user_unusual_activity($userLogs, (int) $uid, $ignoredMap[(int) $uid] ?? 0);
         $result[$uid] = [
             'risk_level'  => $analysis['risk_level'],
             'alert_count' => count($analysis['alerts']),

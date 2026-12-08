@@ -24,6 +24,8 @@ CREATE TABLE IF NOT EXISTS users (
   verify_sent_at INTEGER DEFAULT NULL,
   verify_attempts INTEGER NOT NULL DEFAULT 0,
   otp_purpose TEXT DEFAULT NULL,
+  anomaly_ignored_before_id INTEGER NOT NULL DEFAULT 0,
+  anomaly_ignored_at DATETIME DEFAULT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 

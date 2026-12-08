@@ -2723,6 +2723,52 @@ textarea:focus-visible {
   font-weight: 700;
   color: var(--ink-700);
 }
+.anomaly-box-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.anomaly-box-actions form {
+  margin: 0;
+}
+.ignore-reports-btn,
+.reevaluate-reports-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.ignore-reports-btn {
+  background: #ffffff;
+  color: var(--maroon-800);
+  border: 1px solid #d4a4a4;
+}
+.ignore-reports-btn:hover {
+  background: var(--maroon-800);
+  color: #ffffff;
+  border-color: var(--maroon-800);
+}
+.reevaluate-reports-btn {
+  background: #ffffff;
+  color: var(--ink-700);
+  border: 1px solid var(--line);
+}
+.reevaluate-reports-btn:hover {
+  background: var(--cream-100);
+  color: var(--ink-900);
+}
+.anomaly-dismissed-note {
+  margin-top: 8px !important;
+  font-size: 12.5px !important;
+  color: var(--ink-500) !important;
+  font-style: italic;
+}
 .anomaly-box > p {
   margin: 0;
   font-size: 13.5px;

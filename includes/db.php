@@ -106,6 +106,12 @@ function ensure_sqlite_migrations(PDO $pdo): void
         if (!in_array('otp_purpose', $userColNames, true)) {
             $pdo->exec('ALTER TABLE users ADD COLUMN otp_purpose TEXT DEFAULT NULL');
         }
+        if (!in_array('anomaly_ignored_before_id', $userColNames, true)) {
+            $pdo->exec('ALTER TABLE users ADD COLUMN anomaly_ignored_before_id INTEGER NOT NULL DEFAULT 0');
+        }
+        if (!in_array('anomaly_ignored_at', $userColNames, true)) {
+            $pdo->exec('ALTER TABLE users ADD COLUMN anomaly_ignored_at DATETIME DEFAULT NULL');
+        }
         if ($addedEmailVerified) {
             $pdo->exec("UPDATE users SET email_verified = 1 WHERE account_status = 'active'");
         }
@@ -263,6 +269,12 @@ function ensure_mysql_migrations(PDO $pdo): void
             }
             if (!in_array('otp_purpose', $userColNames, true)) {
                 $pdo->exec('ALTER TABLE `users` ADD COLUMN `otp_purpose` VARCHAR(40) NULL DEFAULT NULL AFTER `verify_attempts`');
+            }
+            if (!in_array('anomaly_ignored_before_id', $userColNames, true)) {
+                $pdo->exec('ALTER TABLE `users` ADD COLUMN `anomaly_ignored_before_id` BIGINT UNSIGNED NOT NULL DEFAULT 0 AFTER `otp_purpose`');
+            }
+            if (!in_array('anomaly_ignored_at', $userColNames, true)) {
+                $pdo->exec('ALTER TABLE `users` ADD COLUMN `anomaly_ignored_at` DATETIME NULL DEFAULT NULL AFTER `anomaly_ignored_before_id`');
             }
             if ($addedEmailVerified) {
                 $pdo->exec("UPDATE `users` SET `email_verified` = 1 WHERE `account_status` = 'active'");

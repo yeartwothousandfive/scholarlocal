@@ -316,6 +316,7 @@ document.addEventListener('DOMContentLoaded', () => {
       document.body.appendChild(backdrop);
     }
 
+    const titleEl = document.getElementById('slConfirmTitle');
     const msgEl = document.getElementById('slConfirmMessage');
     const cancelBtn = document.getElementById('slConfirmCancel');
     const proceedBtn = document.getElementById('slConfirmProceed');
@@ -353,8 +354,14 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         e.preventDefault();
         pendingForm = form;
+        if (titleEl) {
+          titleEl.textContent = form.getAttribute('data-confirm-title') || 'Are you sure?';
+        }
         if (msgEl) {
           msgEl.textContent = form.getAttribute('data-confirm') || 'Are you sure you want to proceed?';
+        }
+        if (proceedBtn) {
+          proceedBtn.textContent = form.getAttribute('data-confirm-label') || 'Confirm Delete';
         }
         backdrop.hidden = false;
         proceedBtn?.focus();

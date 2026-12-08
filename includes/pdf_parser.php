@@ -128,14 +128,43 @@ function pdf_split_authors_string(string $raw): array
  * Checks whether a text block looks like Table of Contents, List of Figures/Tables,
  * or non-abstract front-matter noise.
  */
+function pdf_is_data_dictionary_or_table_noise(string $block): bool
+{
+    if ($block === '') {
+        return true;
+    }
+    if (preg_match('/\b(?:field\s+data\s+type|data\s+type\s+key|column\s+name\s+data\s+type|attribute\s+type\s+description|table\s+structure|data\s+dictionary|entity\s+relationship|connects\s+to\s+[A-Z_]{3,})\b/i', $block)) {
+        return true;
+    }
+    if (preg_match('/^\s*(?:TEXT|VARCHAR|NVARCHAR|INT|INTEGER|BIGINT|DATETIME|DECIMAL|BOOLEAN|CHAR|FLOAT|DOUBLE|ENUM|PK|FK)\b/', $block)) {
+        return true;
+    }
+    if (preg_match_all('/\b(?:VARCHAR|NVARCHAR|INT|INTEGER|BIGINT|SMALLINT|TINYINT|MEDIUMINT|DATETIME|TIMESTAMP|DECIMAL|NUMERIC|BOOLEAN|BOOL|ENUM|MEDIUMTEXT|LONGTEXT|AUTO_INCREMENT|PRIMARY\s+KEY|FOREIGN\s+KEY|NOT\s+NULL|PK|FK)\b/', $block) >= 3) {
+        return true;
+    }
+    if (preg_match_all('/\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b/', $block) >= 3) {
+        return true;
+    }
+    if (preg_match_all('/\b[A-Z]{2,}(?:_[A-Z0-9]{2,})+\b/', $block) >= 2) {
+        return true;
+    }
+    if (substr_count($block, '|') >= 2) {
+        return true;
+    }
+    return false;
+}
+
 function pdf_is_toc_or_frontmatter_noise(string $block): bool
 {
     $trimmed = trim($block);
     if (mb_strlen($trimmed) < 60) {
         return true;
     }
-    $sample = mb_substr($trimmed, 0, 600);
-    if (preg_match('/\b(?:table\s+of\s+contents|list\s+of\s+figures|list\s+of\s+tables|list\s+of\s+appendices|list\s+of\s+abbreviations|approval\s+sheet|certificate\s+of\s+originality|dedication|acknowledgments?|curriculum\s+vitae|in\s+partial\s+fulfillment\s+of\s+the\s+requirements)\b/i', $sample)) {
+    $sample = mb_substr($trimmed, 0, 700);
+    if (preg_match('/\b(?:table\s+of\s+contents|list\s+of\s+figures|list\s+of\s+tables|list\s+of\s+appendices|list\s+of\s+abbreviations|approval\s+sheet|certificate\s+of\s+originality|dedication|acknowledgments?|curriculum\s+vitae|in\s+partial\s+fulfillment\s+of\s+the\s+requirements|republic\s+of\s+the\s+philippines|scholarlocal\s+approved\s+archive|this\s+thesis\s+entitled|has\s+been\s+examined\s+and\s+approved|we\s+hereby\s+certify)\b/i', $sample)) {
+        return true;
+    }
+    if (pdf_is_data_dictionary_or_table_noise($trimmed)) {
         return true;
     }
     if (preg_match('/\.{4,}|(?:\.\s){4,}/', $trimmed)) {
@@ -145,6 +174,7 @@ function pdf_is_toc_or_frontmatter_noise(string $block): bool
     if (count($lines) >= 3) {
         $pageNumLines = 0;
         $figLines = 0;
+        $metaLabelLines = 0;
         foreach ($lines as $ln) {
             if (mb_strlen($ln) < 110 && preg_match('/(?:\s+\d{1,4}|\s+[ivxlcdm]{1,6})$/i', $ln)) {
                 $pageNumLines++;
@@ -152,12 +182,59 @@ function pdf_is_toc_or_frontmatter_noise(string $block): bool
             if (preg_match('/^(?:Figure|Fig\.|Table|Appendix)\s+\d+/i', $ln)) {
                 $figLines++;
             }
+            if (preg_match('/^(?:Title|Authors?|Researchers?|Program|Course|Year|Date|Adviser|Advisor)\s*[:\-]/i', $ln)) {
+                $metaLabelLines++;
+            }
         }
-        if (($pageNumLines / count($lines)) >= 0.35 || $figLines >= 2) {
+        if (($pageNumLines / count($lines)) >= 0.35 || $figLines >= 2 || $metaLabelLines >= 2) {
             return true;
         }
     }
     return false;
+}
+
+function pdf_is_coherent_academic_prose(string $cleaned): bool
+{
+    $len = mb_strlen($cleaned);
+    if ($len < 90 || pdf_is_data_dictionary_or_table_noise($cleaned)) {
+        return false;
+    }
+    if (!preg_match_all('/[A-Za-z]+/', $cleaned, $wm) || count($wm[0]) < 15) {
+        return false;
+    }
+    $words = $wm[0];
+    $wordCount = count($words);
+    $allCaps = 0;
+    $funcHits = 0;
+    $funcSet = [
+        'the' => true, 'of' => true, 'and' => true, 'to' => true, 'in' => true, 'a' => true,
+        'is' => true, 'for' => true, 'that' => true, 'this' => true, 'with' => true, 'as' => true,
+        'by' => true, 'on' => true, 'are' => true, 'be' => true, 'from' => true, 'an' => true,
+        'was' => true, 'were' => true, 'it' => true, 'which' => true, 'using' => true, 'based' => true,
+        'study' => true, 'research' => true, 'system' => true, 'project' => true, 'paper' => true,
+        'develops' => true, 'presents' => true, 'aims' => true, 'designed' => true, 'results' => true,
+    ];
+    foreach ($words as $w) {
+        if (strlen($w) >= 2 && strtoupper($w) === $w) {
+            $allCaps++;
+        }
+        if (isset($funcSet[strtolower($w)])) {
+            $funcHits++;
+        }
+    }
+    if (($allCaps / $wordCount) > 0.30 || ($funcHits / $wordCount) < 0.14) {
+        return false;
+    }
+    $proseChars = preg_match_all('/[A-Za-z\s,.;:()\'\"\-]/', $cleaned);
+    if (($proseChars / max(1, strlen($cleaned))) < 0.80) {
+        return false;
+    }
+    $masked = preg_replace('/\b(?:et\s+al|Fig|No|Dr|Mr|Mrs|Ms|St|Sta|Prof|Engr|Inc|Ltd|vs|e\.g|i\.e)\./i', 'ABBR', $cleaned) ?? $cleaned;
+    $sentences = preg_match_all('/[A-Za-z0-9][.!?](?:\s|$)/', $masked);
+    if ($sentences < 1 || ($sentences === 1 && $len < 140)) {
+        return false;
+    }
+    return true;
 }
 
 /**
@@ -284,26 +361,32 @@ function parse_academic_metadata(string $text): array
     }
 
     // Intelligent Abstract -> Summary -> Background of the Study -> Introduction -> Rationale
-    $stopBoundary = '(?=\n\s*(?:Keywords?|Index\s+Terms?|CHAPTER\s+[12I]{1,2}\b|TABLE\s+OF\s+CONTENTS|LIST\s+OF\s+(?:FIGURES|TABLES|APPENDICES|ABBREVIATIONS)|ACKNOWLEDGMENT|DEDICATION|APPROVAL\s+SHEET|STATEMENT\s+OF\s+THE\s+PROBLEM|OBJECTIVES\s+OF\s+THE\s+STUDY|SIGNIFICANCE\s+OF\s+THE\s+STUDY|SCOPE\s+AND\s+(?:LIMITATION|DELIMITATION)|METHODOLOGY|REFERENCES|BIBLIOGRAPHY)\b|$)';
+    $stopBoundary = '(?=\n\s*(?:Keywords?|Index\s+Terms?|CHAPTER\s+[0-9IVX]+\b|(?:\d+(?:\.\d+)?\s+)?(?:INTRODUCTION|BACKGROUND\s+OF\s+THE\s+STUDY|STATEMENT\s+OF\s+THE\s+PROBLEM|OBJECTIVES\s+OF\s+THE\s+STUDY|SIGNIFICANCE\s+OF\s+THE\s+STUDY|SCOPE\s+AND\s+(?:LIMITATION|DELIMITATION)|METHODOLOGY|DATA\s+DICTIONARY|DATABASE\s+SCHEMA|ENTITY\s+RELATIONSHIP|REFERENCES|BIBLIOGRAPHY)|TABLE\s+OF\s+CONTENTS|LIST\s+OF\s+(?:FIGURES|TABLES|APPENDICES|ABBREVIATIONS)|ACKNOWLEDGMENT|DEDICATION|APPROVAL\s+SHEET)\b|$)';
     $sectionCandidates = [
-        'abstract'     => '/(?:^|\n)\s*ABSTRACT\s*[:\-]?\s*\n+(.+?)' . $stopBoundary . '/is',
-        'summary'      => '/(?:^|\n)\s*(?:EXECUTIVE\s+SUMMARY|PROJECT\s+SUMMARY|STUDY\s+SUMMARY)\s*[:\-]?\s*\n+(.+?)' . $stopBoundary . '/is',
-        'background'   => '/(?:^|\n)\s*(?:(?:\d+(?:\.\d+)?\s+)?BACKGROUND\s+OF\s+THE\s+STUDY|PROJECT\s+BACKGROUND|CONTEXT\s+AND\s+RATIONALE|PROJECT\s+CONTEXT)\s*[:\-]?\s*\n+(.+?)' . $stopBoundary . '/is',
-        'introduction' => '/(?:^|\n)\s*(?:(?:\d+(?:\.\d+)?\s+)?INTRODUCTION)\s*[:\-]?\s*\n+(.+?)' . $stopBoundary . '/is',
-        'rationale'    => '/(?:^|\n)\s*(?:(?:\d+(?:\.\d+)?\s+)?(?:RATIONALE|OVERVIEW\s+OF\s+THE\s+STUDY|PROJECT\s+OVERVIEW|STATEMENT\s+OF\s+THE\s+PROBLEM))\s*[:\-]?\s*\n+(.+?)' . $stopBoundary . '/is',
+        'abstract'     => '/(?:^|\n)[ \t]*(?:(?:[0-9IVX]+\.\s*)?(?:ABSTRACT|Abstract))[ \t]*(?:[:\-\x{2014}][ \t]*|\n+)(.+?)' . $stopBoundary . '/su',
+        'summary'      => '/(?:^|\n)[ \t]*(?:(?:[0-9IVX]+\.\s*)?(?:EXECUTIVE\s+SUMMARY|Executive\s+Summary|PROJECT\s+SUMMARY|Project\s+Summary|STUDY\s+SUMMARY|Study\s+Summary))[ \t]*(?:[:\-\x{2014}][ \t]*|\n+)(.+?)' . $stopBoundary . '/su',
+        'background'   => '/(?:^|\n)[ \t]*(?:(?:\d+(?:\.\d+)?\s+)?(?:BACKGROUND\s+OF\s+THE\s+STUDY|PROJECT\s+BACKGROUND|CONTEXT\s+AND\s+RATIONALE|PROJECT\s+CONTEXT))[ \t]*(?:[:\-\x{2014}][ \t]*|\n+)(.+?)' . $stopBoundary . '/isu',
+        'introduction' => '/(?:^|\n)[ \t]*(?:(?:\d+(?:\.\d+)?\s+)?(?:INTRODUCTION|Introduction))[ \t]*(?:[:\-\x{2014}][ \t]*|\n+)(.+?)' . $stopBoundary . '/su',
+        'rationale'    => '/(?:^|\n)[ \t]*(?:(?:\d+(?:\.\d+)?\s+)?(?:RATIONALE|OVERVIEW\s+OF\s+THE\s+STUDY|PROJECT\s+OVERVIEW|STATEMENT\s+OF\s+THE\s+PROBLEM))[ \t]*(?:[:\-\x{2014}][ \t]*|\n+)(.+?)' . $stopBoundary . '/isu',
     ];
 
-    foreach ($sectionCandidates as $srcKey => $pattern) {
-        if (preg_match_all($pattern, $clean, $matches)) {
-            foreach ($matches[1] as $rawBlock) {
-                if (pdf_is_toc_or_frontmatter_noise($rawBlock)) {
-                    continue;
-                }
-                $cand = trim(preg_replace('/\s+/', ' ', $rawBlock) ?? '');
-                if (mb_strlen($cand) >= 90) {
-                    $abstract = $cand;
-                    $abstractSource = $srcKey;
-                    break 2;
+    $frontCutoff = max(12000, (int) (mb_strlen($clean) * 0.55));
+    $windows = mb_strlen($clean) > $frontCutoff ? [mb_substr($clean, 0, $frontCutoff), $clean] : [$clean];
+
+    foreach ($windows as $window) {
+        foreach ($sectionCandidates as $srcKey => $pattern) {
+            if (preg_match_all($pattern, $window, $matches)) {
+                foreach ($matches[1] as $rawBlock) {
+                    if (pdf_is_toc_or_frontmatter_noise($rawBlock)) {
+                        continue;
+                    }
+                    $cand = trim(preg_replace('/\s+/', ' ', $rawBlock) ?? '');
+                    $cand = preg_replace('/([A-Za-z])-\s+([a-z])/', '$1$2', $cand) ?? $cand;
+                    if (pdf_is_coherent_academic_prose($cand)) {
+                        $abstract = $cand;
+                        $abstractSource = $srcKey;
+                        break 3;
+                    }
                 }
             }
         }

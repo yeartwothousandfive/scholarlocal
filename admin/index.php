@@ -216,7 +216,7 @@ $auditLogs = ($section === 'audit')
     )->fetchAll()
     : [];
 if (!empty($auditLogs)) {
-    scholarlocal_enrich_log_locations($pdo, $auditLogs, 5);
+    scholarlocal_enrich_log_locations($pdo, $auditLogs, 8);
 }
 
 $mailTransport = get_mailer_transport();

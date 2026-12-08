@@ -364,14 +364,85 @@ def _extract_authors(lines: List[str], head_text: str) -> List[str]:
     return []
 
 
+SQL_SCHEMA_TOKEN_RE = re.compile(
+    r"\b(?:VARCHAR|NVARCHAR|INT|INTEGER|BIGINT|SMALLINT|TINYINT|MEDIUMINT|"
+    r"DATETIME|TIMESTAMP|DECIMAL|NUMERIC|BOOLEAN|BOOL|ENUM|MEDIUMTEXT|LONGTEXT|"
+    r"AUTO_INCREMENT|PRIMARY\s+KEY|FOREIGN\s+KEY|NOT\s+NULL|PK|FK)\b"
+)
+
+DATA_DICT_HEADER_RE = re.compile(
+    r"\b(?:field\s+data\s+type|data\s+type\s+key|column\s+name\s+data\s+type|"
+    r"attribute\s+type\s+description|table\s+structure|data\s+dictionary|"
+    r"entity\s+relationship|connects\s+to\s+[A-Z_]{3,})\b",
+    re.I,
+)
+
+COVER_METADATA_RE = re.compile(
+    r"\b(?:republic\s+of\s+the\s+philippines|scholarlocal\s+approved\s+archive|"
+    r"in\s+partial\s+fulfillment\s+of\s+the\s+requirements|"
+    r"approval\s+sheet|this\s+thesis\s+entitled|has\s+been\s+examined\s+and\s+approved|"
+    r"we\s+hereby\s+certify|submitted\s+to\s+the\s+faculty)\b",
+    re.I,
+)
+
+PROSE_FUNCTION_WORDS = frozenset({
+    "the", "of", "and", "to", "in", "a", "is", "for", "that", "this", "with",
+    "as", "by", "on", "are", "be", "from", "an", "was", "were", "it", "which",
+    "or", "at", "can", "also", "through", "into", "between", "using", "based",
+    "study", "research", "system", "project", "paper", "thesis", "capstone",
+    "develops", "developed", "presents", "aims", "designed", "proposed",
+    "provides", "enables", "results", "findings", "students", "users", "data",
+})
+
+
+def _is_data_dictionary_or_table_noise(block: str) -> bool:
+    """Detect database schema tables, data dictionaries, code dumps, or jumbled tabular cells."""
+    if not block:
+        return True
+
+    if DATA_DICT_HEADER_RE.search(block):
+        return True
+
+    # Reject if it begins immediately with a SQL/schema datatype (e.g. from matching a table cell "abstract\nTEXT ...")
+    if re.match(r"^\s*(?:TEXT|VARCHAR|NVARCHAR|INT|INTEGER|BIGINT|DATETIME|DECIMAL|BOOLEAN|CHAR|FLOAT|DOUBLE|ENUM|PK|FK)\b", block):
+        return True
+
+    # Count SQL/schema datatype & key tokens (case-sensitive uppercase)
+    sql_hits = len(SQL_SCHEMA_TOKEN_RE.findall(block))
+    if sql_hits >= 3:
+        return True
+
+    # Count snake_case identifiers (e.g. course_id, uploaded_by, file_path, term_id)
+    snake_hits = len(re.findall(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b", block))
+    if snake_hits >= 3:
+        return True
+
+    # Count ALL_CAPS_UNDERSCORE table/constant identifiers (e.g. VOCABULARY_TERM, PDF_VIEW_LOG)
+    caps_underscore_hits = len(re.findall(r"\b[A-Z]{2,}(?:_[A-Z0-9]{2,})+\b", block))
+    if caps_underscore_hits >= 2:
+        return True
+
+    # Count pipe-delimited metadata lines (e.g. "Program: DIT | Year: 2026 | Archive")
+    if block.count("|") >= 2:
+        return True
+
+    return False
+
+
 def _is_frontmatter_or_toc_noise(block: str) -> bool:
     """Returns True if a text block looks like a Table of Contents, List of Figures/Tables,
-    Approval Sheet, Dedication, Acknowledgment, or non-abstract boilerplate."""
+    Approval Sheet, Cover Page, Data Dictionary, or non-abstract boilerplate."""
     if not block or len(block.strip()) < 60:
         return True
 
-    sample = block[:600]
+    sample = block[:700]
     if TOC_NOISE_HEADING_RE.search(sample):
+        return True
+
+    if COVER_METADATA_RE.search(sample):
+        return True
+
+    if _is_data_dictionary_or_table_noise(block):
         return True
 
     # Dotted TOC leaders (e.g. "Chapter 1 .......... 1" or ". . . . . 12")
@@ -394,11 +465,53 @@ def _is_frontmatter_or_toc_noise(block: str) -> bool:
     if fig_tbl_lines >= 2:
         return True
 
-    # Institutional cover/approval boilerplate
-    if re.search(r"\b(?:in partial fulfillment of the requirements|approval sheet|this thesis entitled|has been examined and approved|we hereby certify)\b", sample, re.I):
+    # Cover-page labeled metadata lines ("Authors: ...", "Program: ...", "Year: ...")
+    meta_label_lines = sum(
+        1 for ln in lines
+        if re.match(r"^(?:Title|Authors?|Researchers?|Program|Course|Year|Date|Adviser|Advisor)\s*[:\-]", ln, re.I)
+    )
+    if meta_label_lines >= 2:
         return True
 
     return False
+
+
+def _is_coherent_academic_prose(cleaned: str) -> bool:
+    """Validate that an extracted abstract is genuine coherent academic prose, not jumbled words or table dumps."""
+    if not cleaned or len(cleaned) < 90:
+        return False
+
+    if _is_data_dictionary_or_table_noise(cleaned) or COVER_METADATA_RE.search(cleaned[:500]):
+        return False
+
+    words = re.findall(r"[A-Za-z]+", cleaned)
+    if len(words) < 15:
+        return False
+
+    # Reject text dominated by ALL-CAPS words (tables, headers, schemas)
+    all_caps_words = sum(1 for w in words if len(w) >= 2 and w.isupper())
+    if (all_caps_words / len(words)) > 0.30:
+        return False
+
+    # Reject text with too many non-prose symbols/digits (e.g. code, tabular numbers, URLs)
+    prose_chars = len(re.findall(r"[A-Za-z\s,.;:()\'\"\-]", cleaned))
+    if (prose_chars / max(1, len(cleaned))) < 0.80:
+        return False
+
+    # Check standard English prose function-word ratio
+    func_hits = sum(1 for w in words if w.lower() in PROSE_FUNCTION_WORDS)
+    if (func_hits / len(words)) < 0.14:
+        return False
+
+    # Count real sentence endings (excluding common abbreviations like "et al.", "Fig.", "Dr.")
+    masked = re.sub(r"\b(?:et\s+al|Fig|No|Dr|Mr|Mrs|Ms|St|Sta|Prof|Engr|Inc|Ltd|vs|e\.g|i\.e)\.", "ABBR", cleaned, flags=re.I)
+    sentences = re.findall(r"[A-Za-z0-9][.!?](?:\s|$)", masked)
+    if len(sentences) < 1:
+        return False
+    if len(sentences) == 1 and len(cleaned) < 140:
+        return False
+
+    return True
 
 
 def _clean_abstract_text(raw: str) -> str:
@@ -414,6 +527,9 @@ def _clean_abstract_text(raw: str) -> str:
         # Skip dotted TOC lines that might have leaked in
         if re.search(r"\.{4,}|(?:\.\s){4,}", s):
             continue
+        # Stop if a numbered database table / data dictionary starts mid-block
+        if re.match(r"^(?:\d+\.\s+[A-Z]{2,}(?:_[A-Z0-9]{2,})+|Field\s+Data\s+Type\s+Key)\b", s):
+            break
         lines.append(s)
     joined = re.sub(r"\s+", " ", " ".join(lines)).strip()
     # Fix hyphenated line breaks like "develop- ment"
@@ -427,54 +543,60 @@ def _extract_abstract_intelligent(text: str) -> Tuple[str, str]:
     """
     Intelligently extract the study Abstract. If no explicit ABSTRACT section exists,
     falls back in priority order to:
-      1. Executive Summary / Project Summary / Summary
+      1. Executive Summary / Project Summary / Study Summary
       2. Background of the Study / Project Background / Project Context / Context and Rationale
       3. Introduction (Chapter 1 body)
       4. Rationale / Overview / Statement of the Problem
       5. First substantive academic prose paragraph
-    Strictly ignores Table of Contents, List of Figures, List of Tables, and front-matter boilerplate.
+    Strictly excludes Table of Contents, List of Figures/Tables, Cover Pages,
+    Database Schemas / Data Dictionaries, and jumbled tabular text.
     Returns (abstract_text, abstract_source).
     """
     stop_boundary = (
         r"(?=\n\s*(?:"
         r"Keywords?|Index\s+Terms?|"
-        r"CHAPTER\s+[12I]{1,2}\b|"
+        r"CHAPTER\s+[0-9IVX]+\b|"
+        r"(?:\d+(?:\.\d+)?\s+)?(?:INTRODUCTION|BACKGROUND\s+OF\s+THE\s+STUDY|STATEMENT\s+OF\s+THE\s+PROBLEM|"
+        r"OBJECTIVES\s+OF\s+THE\s+STUDY|SIGNIFICANCE\s+OF\s+THE\s+STUDY|"
+        r"SCOPE\s+AND\s+(?:LIMITATION|DELIMITATION)|THEORETICAL\s+FRAMEWORK|"
+        r"CONCEPTUAL\s+FRAMEWORK|DEFINITION\s+OF\s+TERMS|REVIEW\s+OF\s+RELATED\s+LITERATURE|"
+        r"METHODOLOGY|DATA\s+DICTIONARY|DATABASE\s+SCHEMA|ENTITY\s+RELATIONSHIP|REFERENCES|BIBLIOGRAPHY)|"
         r"TABLE\s+OF\s+CONTENTS|LIST\s+OF\s+(?:FIGURES|TABLES|APPENDICES|ABBREVIATIONS|ACRONYMS)|"
-        r"ACKNOWLEDGMENT|DEDICATION|APPROVAL\s+SHEET|"
-        r"STATEMENT\s+OF\s+THE\s+PROBLEM|OBJECTIVES\s+OF\s+THE\s+STUDY|"
-        r"SIGNIFICANCE\s+OF\s+THE\s+STUDY|SCOPE\s+AND\s+(?:LIMITATION|DELIMITATION)|"
-        r"THEORETICAL\s+FRAMEWORK|CONCEPTUAL\s+FRAMEWORK|DEFINITION\s+OF\s+TERMS|"
-        r"REVIEW\s+OF\s+RELATED\s+LITERATURE|METHODOLOGY|REFERENCES|BIBLIOGRAPHY"
+        r"ACKNOWLEDGMENT|DEDICATION|APPROVAL\s+SHEET"
         r")\b|$)"
     )
 
-    section_candidates = [
-        ("abstract", r"(?:^|\n)\s*(?:ABSTRACT)\s*[:\-]?\s*\n+(.+?)" + stop_boundary),
-        ("summary", r"(?:^|\n)\s*(?:EXECUTIVE\s+SUMMARY|PROJECT\s+SUMMARY|STUDY\s+SUMMARY)\s*[:\-]?\s*\n+(.+?)" + stop_boundary),
-        ("background", r"(?:^|\n)\s*(?:(?:\d+(?:\.\d+)?\s+)?BACKGROUND\s+OF\s+THE\s+STUDY|PROJECT\s+BACKGROUND|CONTEXT\s+AND\s+RATIONALE|PROJECT\s+CONTEXT)\s*[:\-]?\s*\n+(.+?)" + stop_boundary),
-        ("introduction", r"(?:^|\n)\s*(?:(?:\d+(?:\.\d+)?\s+)?INTRODUCTION)\s*[:\-]?\s*\n+(.+?)" + stop_boundary),
-        ("rationale", r"(?:^|\n)\s*(?:(?:\d+(?:\.\d+)?\s+)?(?:RATIONALE|OVERVIEW\s+OF\s+THE\s+STUDY|PROJECT\s+OVERVIEW|STATEMENT\s+OF\s+THE\s+PROBLEM))\s*[:\-]?\s*\n+(.+?)" + stop_boundary),
+    # Note: ABSTRACT heading requires proper capitalization (ABSTRACT or Abstract, never lowercase "abstract" table cell)
+    section_candidates: List[Tuple[str, str, int]] = [
+        ("abstract", r"(?:^|\n)[ \t]*(?:(?:[0-9IVX]+\.\s*)?(?:ABSTRACT|Abstract))[ \t]*(?:[:\-\u2014][ \t]*|\n+)(.+?)" + stop_boundary, re.S),
+        ("summary", r"(?:^|\n)[ \t]*(?:(?:[0-9IVX]+\.\s*)?(?:EXECUTIVE\s+SUMMARY|Executive\s+Summary|PROJECT\s+SUMMARY|Project\s+Summary|STUDY\s+SUMMARY|Study\s+Summary))[ \t]*(?:[:\-\u2014][ \t]*|\n+)(.+?)" + stop_boundary, re.S),
+        ("background", r"(?:^|\n)[ \t]*(?:(?:\d+(?:\.\d+)?\s+)?(?:BACKGROUND\s+OF\s+THE\s+STUDY|PROJECT\s+BACKGROUND|CONTEXT\s+AND\s+RATIONALE|PROJECT\s+CONTEXT))[ \t]*(?:[:\-\u2014][ \t]*|\n+)(.+?)" + stop_boundary, re.I | re.S),
+        ("introduction", r"(?:^|\n)[ \t]*(?:(?:\d+(?:\.\d+)?\s+)?(?:INTRODUCTION|Introduction))[ \t]*(?:[:\-\u2014][ \t]*|\n+)(.+?)" + stop_boundary, re.S),
+        ("rationale", r"(?:^|\n)[ \t]*(?:(?:\d+(?:\.\d+)?\s+)?(?:RATIONALE|OVERVIEW\s+OF\s+THE\s+STUDY|PROJECT\s+OVERVIEW|STATEMENT\s+OF\s+THE\s+PROBLEM))[ \t]*(?:[:\-\u2014][ \t]*|\n+)(.+?)" + stop_boundary, re.I | re.S),
     ]
 
-    for source_key, pattern in section_candidates:
-        for m in re.finditer(pattern, text, re.I | re.S):
-            raw_block = m.group(1).strip()
-            # Ensure we didn't match an entry inside the Table of Contents (e.g. "ABSTRACT ........ iii")
-            if _is_frontmatter_or_toc_noise(raw_block):
-                continue
-            cleaned = _clean_abstract_text(raw_block)
-            if len(cleaned) >= 90 and len(re.findall(r"[A-Za-z]{3,}", cleaned)) >= 15:
-                return cleaned, source_key
+    # Prefer matches in the first half of the document (front matter / Chapter 1) before later pages
+    front_cutoff = max(12000, int(len(text) * 0.55))
+    search_windows = [text[:front_cutoff], text] if len(text) > front_cutoff else [text]
 
-    # Final intelligent prose fallback: pick first real academic prose paragraphs (skipping TOC/front-matter)
-    paras = [p.strip() for p in re.split(r"\n\s*\n", text) if len(p.strip()) >= 120]
+    for window in search_windows:
+        for source_key, pattern, flags in section_candidates:
+            for m in re.finditer(pattern, window, flags):
+                raw_block = m.group(1).strip()
+                if _is_frontmatter_or_toc_noise(raw_block):
+                    continue
+                cleaned = _clean_abstract_text(raw_block)
+                if _is_coherent_academic_prose(cleaned):
+                    return cleaned, source_key
+
+    # Final intelligent prose fallback: pick first genuine academic prose paragraphs
+    paras = [p.strip() for p in re.split(r"\n\s*\n", text[:front_cutoff]) if len(p.strip()) >= 120]
     collected: List[str] = []
     for p in paras:
         if _is_frontmatter_or_toc_noise(p):
             continue
         cleaned_p = _clean_abstract_text(p)
-        # Must look like prose (at least 2 sentence endings or >= 160 chars with normal punctuation)
-        if len(cleaned_p) >= 120 and len(re.findall(r"[.!?](?:\s|$)", cleaned_p)) >= 1:
+        if _is_coherent_academic_prose(cleaned_p):
             collected.append(cleaned_p)
             if len(" ".join(collected)) >= 600 or len(collected) >= 2:
                 break

@@ -65,7 +65,7 @@ $stmt->execute($params);
 $logs = $stmt->fetchAll();
 
 // Enrich any unresolved public IPs (capped so export stays fast)
-scholarlocal_enrich_log_locations($pdo, $logs, 8);
+scholarlocal_enrich_log_locations($pdo, $logs, 12);
 
 $rows = [];
 $actionCounts = [];

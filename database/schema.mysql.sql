@@ -29,6 +29,8 @@ CREATE TABLE IF NOT EXISTS `users` (
   `verify_sent_at` BIGINT UNSIGNED NULL,
   `verify_attempts` TINYINT UNSIGNED NOT NULL DEFAULT 0,
   `otp_purpose` VARCHAR(40) NULL DEFAULT NULL,
+  `anomaly_ignored_before_id` BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  `anomaly_ignored_at` DATETIME NULL DEFAULT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
   UNIQUE KEY `uq_users_email` (`email`),
