@@ -2,13 +2,23 @@
 declare(strict_types=1);
 
 /**
- * Automated PDF text extraction, Tesseract OCR preprocessing, and academic metadata parser.
+ * Automated Full-Document PDF text extraction, Tesseract OCR preprocessing, and academic metadata parser.
  *
  * Pipeline priority:
  *  1. Python extractor (`algo/pdf_ocr_extract.py`) with pypdf/pdfplumber/pdftotext + Tesseract OCR (pytesseract + OpenCV)
  *  2. CLI `pdftotext` + `pdftoppm` & `tesseract` OCR fallback
  *  3. Pure-PHP FlateDecode stream parser fallback (for restricted shared hosting without shell_exec)
  */
+
+function pdf_max_text_chars(): int
+{
+    return defined('MAX_EXTRACTED_TEXT_CHARS') ? (int) MAX_EXTRACTED_TEXT_CHARS : 2000000;
+}
+
+function pdf_ocr_max_pages(): int
+{
+    return defined('OCR_MAX_PAGES') ? (int) OCR_MAX_PAGES : 60;
+}
 
 function pdf_unescape_literal(string $str): string
 {
@@ -33,16 +43,6 @@ function pdf_shell_exec_available(): bool
 
 /**
  * Pure-PHP / regex academic metadata parser used as fallback when Python is unavailable.
- *
- * @return array{
- *   title: string,
- *   authors: string,
- *   year: ?int,
- *   program: string,
- *   keywords: string,
- *   abstract: string,
- *   missing_fields: string[]
- * }
  */
 function parse_academic_metadata(string $text): array
 {
@@ -97,7 +97,6 @@ function parse_academic_metadata(string $text): array
         }
     }
 
-    // Cover-page title heuristic
     if ($title === '') {
         $boilerplate = '/^(?:republic of the philippines|polytechnic university of the philippines|office of the|institute of technology|department|a (?:capstone|thesis|research)|presented to|submitted to|in partial fulfillment|manila|sta\.?\s*mesa|program\s*:|authors?\s*:|year\s*:)/i';
         $titleLines = [];
@@ -218,17 +217,18 @@ function pdf_extract_pure_php(string $filePath): string
 
     $joined = trim(preg_replace('/[ \t]+/', ' ', implode("\n", $extracted)) ?? '');
     $joined = preg_replace('/[^\x0A\x20-\x7E]/', ' ', $joined) ?? '';
-    return trim(mb_substr($joined, 0, 50000));
+    return trim(mb_substr($joined, 0, pdf_max_text_chars()));
 }
 
 /**
  * CLI pdftoppm + tesseract OCR fallback when Python helper is unavailable.
  */
-function pdf_extract_cli_ocr(string $filePath, int $maxPages = 8): string
+function pdf_extract_cli_ocr(string $filePath, ?int $maxPages = null): string
 {
     if (!pdf_shell_exec_available()) {
         return '';
     }
+    $maxPages = $maxPages ?? pdf_ocr_max_pages();
     $pdftoppm = trim((string) @shell_exec('command -v pdftoppm 2>/dev/null'));
     $tesseract = trim((string) @shell_exec('command -v tesseract 2>/dev/null'));
     if ($pdftoppm === '' || $tesseract === '') {
@@ -255,21 +255,11 @@ function pdf_extract_cli_ocr(string $filePath, int $maxPages = 8): string
     }
     @rmdir($tmpDir);
 
-    return trim(mb_substr(implode("\n\n", $chunks), 0, 50000));
+    return trim(mb_substr(implode("\n\n", $chunks), 0, pdf_max_text_chars()));
 }
 
 /**
  * Full automated PDF extraction + OCR + academic metadata parser.
- *
- * @return array{
- *   ok: bool,
- *   extraction_method: string,
- *   ocr_used: bool,
- *   char_count: int,
- *   needs_manual_fallback: bool,
- *   metadata: array<string, mixed>,
- *   text: string
- * }
  */
 function extract_pdf_with_metadata(string $filePath): array
 {
@@ -285,7 +275,7 @@ function extract_pdf_with_metadata(string $filePath): array
         ];
     }
 
-    // 1. Primary: Python digital + Tesseract OCR + OpenCV preprocessing pipeline
+    // 1. Primary: Python digital (ALL pages) + Tesseract OCR + OpenCV preprocessing pipeline
     if (pdf_shell_exec_available()) {
         $python = trim((string) @shell_exec('command -v python3 2>/dev/null'));
         $script = dirname(__DIR__) . '/algo/pdf_ocr_extract.py';
@@ -301,7 +291,7 @@ function extract_pdf_with_metadata(string $filePath): array
         }
     }
 
-    // 2. Fallback: CLI pdftotext -> pure-PHP -> CLI pdftoppm + tesseract OCR
+    // 2. Fallback: CLI pdftotext (ALL pages) -> pure-PHP -> CLI pdftoppm + tesseract OCR
     $text = '';
     $method = 'digital';
     $ocrUsed = false;
@@ -333,7 +323,7 @@ function extract_pdf_with_metadata(string $filePath): array
         }
     }
 
-    $text = mb_substr($text, 0, 50000);
+    $text = mb_substr($text, 0, pdf_max_text_chars());
     $metadata = parse_academic_metadata($text);
 
     return [
@@ -354,5 +344,5 @@ function extract_pdf_text(string $filePath): string
 {
     $res = extract_pdf_with_metadata($filePath);
     $clean = trim(preg_replace('/\s+/', ' ', (string) ($res['text'] ?? '')) ?? '');
-    return mb_substr($clean, 0, 50000);
+    return mb_substr($clean, 0, pdf_max_text_chars());
 }

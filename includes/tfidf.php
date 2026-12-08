@@ -2,8 +2,24 @@
 declare(strict_types=1);
 
 /**
- * TF-IDF and Cosine Similarity Engine for ScholarLocal
- * Supports diacritic folding, stop-word removal, suffix normalization/stemming, and unigrams + bigrams.
+ * Full-Document Graduated TF-IDF, Cosine Similarity & Phrase/Name Search Engine for ScholarLocal
+ *
+ * Field TF Weights (per-field weighted tokenization without artificial cross-field bigrams):
+ *   Title          = 4.0x
+ *   Authors        = 2.5x
+ *   Keywords       = 2.5x
+ *   Abstract       = 1.5x
+ *   Program        = 1.0x
+ *   Full PDF Body  = 1.0x
+ *
+ * Graduated Phrase / Name Boosts:
+ *   Exact match in Title              = +0.40
+ *   Exact match in Authors / Keywords = +0.32
+ *   Exact match in Abstract           = +0.24
+ *   All query words in Metadata       = +0.18
+ *   Exact match in Full PDF Body      = +0.16
+ *   All query words in Full PDF Body  = +0.10
+ *   Partial words in PDF Body only    = up to +0.06
  */
 
 const BASE_STOP_WORDS = [
@@ -19,6 +35,15 @@ const DOMAIN_STOP_WORDS = [
 const STOP_WORDS = [
     ...BASE_STOP_WORDS,
     ...DOMAIN_STOP_WORDS,
+];
+
+const FIELD_TF_WEIGHTS = [
+    'title'          => 4.0,
+    'authors'        => 2.5,
+    'keywords'       => 2.5,
+    'abstract'       => 1.5,
+    'program'        => 1.0,
+    'extracted_text' => 1.0,
 ];
 
 function tfidf_fold_ascii(string $text): string
@@ -95,44 +120,84 @@ function tfidf_tokenize(string $text, bool $includeBigrams = true, bool $useDoma
 }
 
 /**
- * Build weighted token list for a study record.
- * @return string[]
+ * Compute per-field weighted normalized TF map for a study record.
+ * Tokenizes each field separately to apply exact field weights (Title 4x, Authors/Keywords 2.5x,
+ * Abstract 1.5x, Program/Body 1x) without introducing cross-field boundary bigrams.
+ *
+ * @return array{tf: array<string, float>, token_count: int}
  */
-function tfidf_document_tokens(array $study, bool $useDomainStopWords = true): array
+function tfidf_document_weighted_tf(array $study, bool $useDomainStopWords = true): array
 {
     $keywords = is_array($study['keywords'] ?? null)
         ? implode(' ', $study['keywords'])
         : (string) ($study['keywords'] ?? '');
 
-    $weightedText = implode(' ', [
-        $study['title'] ?? '',
-        $study['title'] ?? '',
-        $study['title'] ?? '',
-        $keywords,
-        $keywords,
-        $study['abstract'] ?? '',
-        $study['authors'] ?? '',
-        $study['program'] ?? '',
-        $study['extracted_text'] ?? '',
-    ]);
+    $fields = [
+        'title'          => (string) ($study['title'] ?? ''),
+        'authors'        => (string) ($study['authors'] ?? ''),
+        'keywords'       => $keywords,
+        'abstract'       => (string) ($study['abstract'] ?? ''),
+        'program'        => (string) ($study['program'] ?? ''),
+        'extracted_text' => (string) ($study['extracted_text'] ?? ''),
+    ];
 
-    return tfidf_tokenize($weightedText, true, $useDomainStopWords);
+    $weightedCounts = [];
+    $totalWeight = 0.0;
+    $rawTokenCount = 0;
+
+    foreach ($fields as $fieldName => $text) {
+        if (trim($text) === '') {
+            continue;
+        }
+        $weight = FIELD_TF_WEIGHTS[$fieldName] ?? 1.0;
+        $tokens = tfidf_tokenize($text, true, $useDomainStopWords);
+        $rawTokenCount += count($tokens);
+        foreach ($tokens as $tok) {
+            $weightedCounts[$tok] = ($weightedCounts[$tok] ?? 0.0) + $weight;
+            $totalWeight += $weight;
+        }
+    }
+
+    if ($totalWeight <= 0.0) {
+        return ['tf' => [], 'token_count' => 0];
+    }
+
+    $tf = [];
+    foreach ($weightedCounts as $tok => $wCount) {
+        $tf[(string) $tok] = $wCount / $totalWeight;
+    }
+
+    return [
+        'tf'          => $tf,
+        'token_count' => $rawTokenCount,
+    ];
 }
 
 /**
- * Compute smoothed IDF map across all token sets.
- * @param array<int, string[]> $tokenSets
+ * Backward-compatible helper returning unique/flat token list for a study.
+ * @return string[]
+ */
+function tfidf_document_tokens(array $study, bool $useDomainStopWords = true): array
+{
+    $weighted = tfidf_document_weighted_tf($study, $useDomainStopWords);
+    return array_keys($weighted['tf']);
+}
+
+/**
+ * Compute smoothed IDF map across precomputed TF maps or token lists.
+ * @param array<int, array<string, float>|string[]> $docItems
  * @return array<string, float>
  */
-function tfidf_build_idf(array $tokenSets): array
+function tfidf_build_idf(array $docItems): array
 {
-    $docCount = count($tokenSets);
+    $docCount = count($docItems);
     $df = [];
 
-    foreach ($tokenSets as $tokens) {
-        $unique = array_unique($tokens);
+    foreach ($docItems as $item) {
+        $unique = array_is_list($item) ? array_unique($item) : array_keys($item);
         foreach ($unique as $token) {
-            $df[$token] = ($df[$token] ?? 0) + 1;
+            $tokStr = (string) $token;
+            $df[$tokStr] = ($df[$tokStr] ?? 0) + 1;
         }
     }
 
@@ -144,17 +209,29 @@ function tfidf_build_idf(array $tokenSets): array
 }
 
 /**
- * Vectorize a token list into TF-IDF weights.
- * @param string[] $tokens
+ * Vectorize a token list OR precomputed TF map into TF-IDF weights.
+ * @param array<string, float>|string[] $tokensOrTf
  * @param array<string, float> $idf
  * @return array<string, float>
  */
-function tfidf_vectorize(array $tokens, array $idf): array
+function tfidf_vectorize(array $tokensOrTf, array $idf): array
 {
-    $length = max(count($tokens), 1);
-    $counts = array_count_values($tokens);
-    $vector = [];
+    if (empty($tokensOrTf)) {
+        return [];
+    }
 
+    $vector = [];
+    if (!array_is_list($tokensOrTf)) {
+        foreach ($tokensOrTf as $token => $tfVal) {
+            if (isset($idf[$token])) {
+                $vector[$token] = (float) $tfVal * $idf[$token];
+            }
+        }
+        return $vector;
+    }
+
+    $length = max(count($tokensOrTf), 1);
+    $counts = array_count_values($tokensOrTf);
     foreach ($counts as $token => $count) {
         if (isset($idf[$token])) {
             $vector[$token] = ($count / $length) * $idf[$token];
@@ -197,12 +274,178 @@ function tfidf_cosine_similarity(array $left, array $right): float
 }
 
 /**
- * Rank candidate studies against a search query using TF-IDF and Cosine Similarity.
- * Optional $corpusStudies allows computing global IDF across the entire archive even when metadata filters narrow $studies.
+ * Evaluates graduated per-field exact phrase and multi-word matches across Title,
+ * Authors/Keywords, Abstract, and Full PDF Body, returning a context snippet when matched in the body.
+ *
+ * @return array{source: string, snippet: string, phrase_score: float}
+ */
+function tfidf_evaluate_fulltext_match(array $study, string $query): array
+{
+    $cleanQuery = trim(preg_replace('/\s+/', ' ', $query) ?? '');
+    if ($cleanQuery === '') {
+        return ['source' => 'none', 'snippet' => '', 'phrase_score' => 0.0];
+    }
+
+    $foldedQuery = tfidf_fold_ascii($cleanQuery);
+    $queryWords = array_values(array_filter(
+        preg_split('/[^a-z0-9]+/', $foldedQuery, -1, PREG_SPLIT_NO_EMPTY) ?: [],
+        static fn(string $w): bool => strlen($w) >= 2
+    ));
+
+    $foldedTitle = tfidf_fold_ascii((string) ($study['title'] ?? ''));
+    $foldedAuthorsKeywords = tfidf_fold_ascii(
+        (string) ($study['authors'] ?? '') . ' ' . (string) ($study['keywords'] ?? '')
+    );
+    $foldedAbstract = tfidf_fold_ascii((string) ($study['abstract'] ?? ''));
+    $foldedMeta = trim($foldedTitle . ' ' . $foldedAuthorsKeywords . ' ' . $foldedAbstract);
+
+    $bodyText = trim((string) ($study['extracted_text'] ?? ''));
+    $foldedBody = $bodyText !== '' ? tfidf_fold_ascii($bodyText) : '';
+
+    $titleExact = ($foldedQuery !== '' && str_contains($foldedTitle, $foldedQuery));
+    $authorKwExact = ($foldedQuery !== '' && str_contains($foldedAuthorsKeywords, $foldedQuery));
+    $abstractExact = ($foldedQuery !== '' && str_contains($foldedAbstract, $foldedQuery));
+    $bodyExact = ($foldedBody !== '' && $foldedQuery !== '' && str_contains($foldedBody, $foldedQuery));
+
+    $metaWordHits = 0;
+    $bodyWordHits = 0;
+    $totalWords = count($queryWords);
+    foreach ($queryWords as $w) {
+        if (str_contains($foldedMeta, $w)) {
+            $metaWordHits++;
+        }
+        if ($foldedBody !== '' && str_contains($foldedBody, $w)) {
+            $bodyWordHits++;
+        }
+    }
+
+    $metaAllWords = ($totalWords > 0 && $metaWordHits === $totalWords);
+    $bodyAllWords = ($totalWords > 0 && $bodyWordHits === $totalWords);
+
+    // Graduated hierarchy: Title > Authors/Keywords > Abstract > All Meta > Body Exact > Body All > Body Partial
+    $phraseScore = 0.0;
+    $source = 'none';
+    $snippet = '';
+
+    if ($titleExact) {
+        $phraseScore = 0.40;
+        $source = 'metadata';
+    } elseif ($authorKwExact) {
+        $phraseScore = 0.32;
+        $source = 'metadata';
+    } elseif ($abstractExact) {
+        $phraseScore = 0.24;
+        $source = 'metadata';
+    } elseif ($metaAllWords && $totalWords >= 2) {
+        $phraseScore = 0.18;
+        $source = 'metadata';
+    } elseif ($bodyExact) {
+        $phraseScore = 0.16;
+        $source = 'full_text';
+    } elseif ($bodyAllWords) {
+        $phraseScore = 0.10;
+        $source = 'full_text';
+    } elseif ($bodyWordHits > 0 && $metaWordHits === 0) {
+        $phraseScore = round(0.06 * ($bodyWordHits / max(1, $totalWords)), 4);
+        $source = 'full_text';
+    }
+
+    // Build highlighted context snippet whenever the PDF body matched and title/authors/keywords didn't already exact-match
+    if ($bodyText !== '' && ($source === 'full_text' || (!$titleExact && !$authorKwExact && ($bodyExact || $bodyAllWords)))) {
+        $pos = false;
+        if ($bodyExact) {
+            $pos = mb_stripos($bodyText, $cleanQuery, 0, 'UTF-8');
+            if ($pos === false) {
+                $pos = strpos($foldedBody, $foldedQuery);
+            }
+        }
+        if ($pos === false && !empty($queryWords)) {
+            $sortedWords = $queryWords;
+            usort($sortedWords, static fn(string $a, string $b): int => strlen($b) <=> strlen($a));
+            foreach ($sortedWords as $w) {
+                $p = mb_stripos($bodyText, $w, 0, 'UTF-8');
+                if ($p !== false) {
+                    $pos = $p;
+                    break;
+                }
+            }
+        }
+        if ($pos !== false) {
+            $start = max(0, (int) $pos - 85);
+            $rawSlice = mb_substr($bodyText, $start, 220, 'UTF-8');
+            $rawSlice = trim(preg_replace('/\s+/', ' ', $rawSlice) ?? '');
+            if ($start > 0) {
+                $rawSlice = '…' . ltrim($rawSlice);
+            }
+            if ($start + 220 < mb_strlen($bodyText, 'UTF-8')) {
+                $rawSlice = rtrim($rawSlice) . '…';
+            }
+            $snippet = $rawSlice;
+        }
+    }
+
+    return [
+        'source'       => $source,
+        'snippet'      => $snippet,
+        'phrase_score' => $phraseScore,
+    ];
+}
+
+/**
+ * Ensures full PDF text is extracted for studies that have an uploaded PDF on disk
+ * but only stubbed/short extracted_text.
+ */
+function tfidf_hydrate_missing_pdf_text(PDO $pdo, array &$studies): void
+{
+    if (!function_exists('extract_pdf_with_metadata')) {
+        $parserPath = __DIR__ . '/pdf_parser.php';
+        if (is_file($parserPath)) {
+            require_once $parserPath;
+        }
+    }
+    if (!function_exists('extract_pdf_with_metadata')) {
+        return;
+    }
+
+    $upd = $pdo->prepare('UPDATE studies SET extracted_text = ?, extraction_method = ? WHERE id = ?');
+    foreach ($studies as &$study) {
+        $existingLen = mb_strlen(trim((string) ($study['extracted_text'] ?? '')), 'UTF-8');
+        $pdfFile = (string) ($study['pdf_filename'] ?? '');
+        if ($existingLen >= 400 || $pdfFile === '' || ($study['file_status'] ?? '') !== 'available') {
+            continue;
+        }
+        $fullPath = UPLOAD_DIR . '/' . basename($pdfFile);
+        if (!is_file($fullPath) || !is_readable($fullPath)) {
+            continue;
+        }
+        $parsed = extract_pdf_with_metadata($fullPath);
+        $newText = trim(preg_replace('/\s+/', ' ', (string) ($parsed['text'] ?? '')) ?? '');
+        if (mb_strlen($newText, 'UTF-8') > $existingLen) {
+            $maxChars = defined('MAX_EXTRACTED_TEXT_CHARS') ? (int) MAX_EXTRACTED_TEXT_CHARS : 2000000;
+            $newText = mb_substr($newText, 0, $maxChars, 'UTF-8');
+            $method = (string) ($parsed['extraction_method'] ?? 'digital');
+            if (!in_array($method, ['digital', 'ocr', 'manual', 'none'], true)) {
+                $method = 'digital';
+            }
+            $study['extracted_text'] = $newText;
+            $study['extraction_method'] = $method;
+            try {
+                $upd->execute([$newText, $method, (int) $study['id']]);
+            } catch (Throwable $ex) {
+                // Non-fatal hydration update
+            }
+        }
+    }
+    unset($study);
+}
+
+/**
+ * Rank candidate studies against a search query using graduated per-field TF-IDF + Cosine Similarity
+ * combined with graduated full-document phrase/name matching.
  *
  * @param array<int, array<string, mixed>> $studies
  * @param array<int, array<string, mixed>>|null $corpusStudies
- * @return array<int, array{id: int|string, score: float}>
+ * @return array<int, array{id: int|string, score: float, match_source: string, match_snippet: string}>
  */
 function tfidf_rank_studies(array $studies, string $query, ?array $corpusStudies = null): array
 {
@@ -213,36 +456,41 @@ function tfidf_rank_studies(array $studies, string $query, ?array $corpusStudies
 
     $useDomainStopWords = true;
     $queryTokens = tfidf_tokenize($query, true, true);
-    // Fallback: if the user searched only domain stopwords (e.g. "PUP ITECH" or "research system"), retry without domain stopwords
     if (empty($queryTokens)) {
         $useDomainStopWords = false;
         $queryTokens = tfidf_tokenize($query, true, false);
-        if (empty($queryTokens)) {
-            return [];
+    }
+
+    $idf = [];
+    $queryVector = [];
+    if (!empty($queryTokens)) {
+        $idfSource = ($corpusStudies !== null && !empty($corpusStudies)) ? $corpusStudies : $studies;
+        $corpusTfMaps = [];
+        foreach ($idfSource as $idx => $doc) {
+            $corpusTfMaps[$idx] = tfidf_document_weighted_tf($doc, $useDomainStopWords)['tf'];
         }
-    }
-
-    $idfSource = ($corpusStudies !== null && !empty($corpusStudies)) ? $corpusStudies : $studies;
-    $corpusTokenSets = [];
-    foreach ($idfSource as $idx => $doc) {
-        $corpusTokenSets[$idx] = tfidf_document_tokens($doc, $useDomainStopWords);
-    }
-    $idf = tfidf_build_idf($corpusTokenSets);
-
-    $queryVector = tfidf_vectorize($queryTokens, $idf);
-    if (empty($queryVector)) {
-        return [];
+        $idf = tfidf_build_idf($corpusTfMaps);
+        $queryVector = tfidf_vectorize($queryTokens, $idf);
     }
 
     $results = [];
     foreach ($studies as $study) {
-        $docTokens = tfidf_document_tokens($study, $useDomainStopWords);
-        $docVector = tfidf_vectorize($docTokens, $idf);
-        $score = tfidf_cosine_similarity($queryVector, $docVector);
-        if ($score > 0.0) {
+        $cosineScore = 0.0;
+        if (!empty($queryVector)) {
+            $docTf = tfidf_document_weighted_tf($study, $useDomainStopWords)['tf'];
+            $docVector = tfidf_vectorize($docTf, $idf);
+            $cosineScore = tfidf_cosine_similarity($queryVector, $docVector);
+        }
+
+        $ft = tfidf_evaluate_fulltext_match($study, $query);
+        $combinedScore = min(1.0, $cosineScore + $ft['phrase_score']);
+
+        if ($combinedScore > 0.0) {
             $results[] = [
-                'id'    => $study['id'],
-                'score' => round($score, 4),
+                'id'            => $study['id'],
+                'score'         => round($combinedScore, 4),
+                'match_source'  => $ft['source'] !== 'none' ? $ft['source'] : 'metadata',
+                'match_snippet' => $ft['snippet'],
             ];
         }
     }
@@ -262,10 +510,10 @@ function tfidf_related_studies(array $studies, int|string $targetId, int $limit 
         return [];
     }
 
-    $tokenSets = [];
+    $tfMaps = [];
     $targetIdx = null;
     foreach ($studies as $idx => $study) {
-        $tokenSets[$idx] = tfidf_document_tokens($study);
+        $tfMaps[$idx] = tfidf_document_weighted_tf($study)['tf'];
         if ((string) $study['id'] === (string) $targetId) {
             $targetIdx = $idx;
         }
@@ -275,15 +523,15 @@ function tfidf_related_studies(array $studies, int|string $targetId, int $limit 
         return [];
     }
 
-    $idf = tfidf_build_idf($tokenSets);
-    $targetVector = tfidf_vectorize($tokenSets[$targetIdx], $idf);
+    $idf = tfidf_build_idf($tfMaps);
+    $targetVector = tfidf_vectorize($tfMaps[$targetIdx], $idf);
 
     $matches = [];
     foreach ($studies as $idx => $study) {
         if ($idx === $targetIdx) {
             continue;
         }
-        $candidateVector = tfidf_vectorize($tokenSets[$idx], $idf);
+        $candidateVector = tfidf_vectorize($tfMaps[$idx], $idf);
         $score = tfidf_cosine_similarity($targetVector, $candidateVector);
         if ($score > 0.0) {
             $matches[] = [
@@ -298,7 +546,7 @@ function tfidf_related_studies(array $studies, int|string $targetId, int $limit 
 }
 
 /**
- * Compute raw normalized Term Frequency (TF) map for a token array.
+ * Compute raw normalized Term Frequency (TF) map for a flat token array.
  *
  * @param string[] $tokens
  * @return array<string, float>
@@ -315,15 +563,20 @@ function tfidf_compute_tf(array $tokens): array
 }
 
 /**
- * Full batch recalculation of per-document TF vectors and global corpus IDF statistics.
- * Designed for off-peak scheduled runs (`scripts/recalculate_idf.php`) and Admin re-index actions.
+ * Full batch recalculation of per-document weighted TF vectors and global corpus IDF statistics.
+ * Automatically hydrates full PDF text for any studies with attached PDFs whose text is missing/stubbed.
  *
  * @return array{documents: int, vocabulary: int, elapsed_ms: float}
  */
 function tfidf_recalculate_corpus(PDO $pdo): array
 {
     $start = microtime(true);
-    $studies = $pdo->query("SELECT id, title, authors, year, program, abstract, keywords, extracted_text FROM studies WHERE review_status = 'approved'")->fetchAll();
+    $studies = $pdo->query(
+        "SELECT id, title, authors, year, program, abstract, keywords, extracted_text, pdf_filename, file_status
+         FROM studies WHERE review_status = 'approved'"
+    )->fetchAll();
+
+    tfidf_hydrate_missing_pdf_text($pdo, $studies);
 
     $docCount = count($studies);
     $df = [];
@@ -331,10 +584,9 @@ function tfidf_recalculate_corpus(PDO $pdo): array
 
     foreach ($studies as $study) {
         $sid = (int) $study['id'];
-        $tokens = tfidf_document_tokens($study, true);
-        $tf = tfidf_compute_tf($tokens);
-        $tfById[$sid] = ['count' => count($tokens), 'tf' => $tf];
-        foreach (array_keys($tf) as $token) {
+        $weighted = tfidf_document_weighted_tf($study, true);
+        $tfById[$sid] = ['count' => $weighted['token_count'], 'tf' => $weighted['tf']];
+        foreach (array_keys($weighted['tf']) as $token) {
             $df[$token] = ($df[$token] ?? 0) + 1;
         }
     }
@@ -371,7 +623,7 @@ function tfidf_recalculate_corpus(PDO $pdo): array
 }
 
 /**
- * Incrementally update a single study's TF vector and global corpus IDF statistics.
+ * Incrementally update a single study's weighted TF vector and global corpus IDF statistics.
  */
 function tfidf_index_study(PDO $pdo, array $study): void
 {
@@ -390,8 +642,8 @@ function tfidf_index_study(PDO $pdo, array $study): void
     $oldRow = $oldVecStmt->fetch();
     $oldTokens = $oldRow ? array_keys(json_decode((string) $oldRow['tf_json'], true) ?: []) : [];
 
-    $newTokens = tfidf_document_tokens($study, true);
-    $newTf = tfidf_compute_tf($newTokens);
+    $weighted = tfidf_document_weighted_tf($study, true);
+    $newTf = $weighted['tf'];
     $newTokenKeys = array_keys($newTf);
 
     $removed = array_diff($oldTokens, $newTokenKeys);
@@ -402,7 +654,7 @@ function tfidf_index_study(PDO $pdo, array $study): void
     $upsertVec = DB_DRIVER === 'sqlite'
         ? 'INSERT OR REPLACE INTO study_vectors (study_id, token_count, tf_json, updated_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)'
         : 'REPLACE INTO study_vectors (study_id, token_count, tf_json, updated_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)';
-    $pdo->prepare($upsertVec)->execute([$sid, count($newTokens), json_encode($newTf, JSON_UNESCAPED_UNICODE)]);
+    $pdo->prepare($upsertVec)->execute([$sid, $weighted['token_count'], json_encode($newTf, JSON_UNESCAPED_UNICODE)]);
 
     $selIdf = $pdo->prepare('SELECT df FROM corpus_idf WHERE token = ? LIMIT 1');
     $upsertIdf = DB_DRIVER === 'sqlite'
@@ -411,7 +663,6 @@ function tfidf_index_study(PDO $pdo, array $study): void
     $updIdfStmt = $pdo->prepare($upsertIdf);
     $delIdfStmt = $pdo->prepare('DELETE FROM corpus_idf WHERE token = ?');
 
-    // Incremental DF & IDF adjustment for removed tokens
     foreach ($removed as $tok) {
         $tokStr = (string) $tok;
         $selIdf->execute([$tokStr]);
@@ -428,7 +679,6 @@ function tfidf_index_study(PDO $pdo, array $study): void
         }
     }
 
-    // Incremental DF & IDF adjustment for added tokens
     foreach ($added as $tok) {
         $tokStr = (string) $tok;
         $selIdf->execute([$tokStr]);
@@ -467,7 +717,8 @@ function tfidf_remove_study_index(PDO $pdo, int $studyId): void
         }
         $newDf = (int) $cur['df'] - 1;
         if ($newDf <= 0) {
-            $delIdf->execute([$tokStr]);
+            $delIdfStmt = $delIdf;
+            $delIdfStmt->execute([$tokStr]);
         } else {
             $idfVal = log(($docCount + 1) / ($newDf + 1)) + 1.0;
             $updIdf->execute([$newDf, $idfVal, $tokStr]);
@@ -476,10 +727,11 @@ function tfidf_remove_study_index(PDO $pdo, int $studyId): void
 }
 
 /**
- * Fast indexed TF-IDF + Cosine Similarity search using precomputed study_vectors and corpus_idf.
+ * Fast indexed full-document TF-IDF + Cosine Similarity search with graduated per-field
+ * phrase/name boosts and context snippet extraction.
  *
  * @param int[]|null $candidateIds Optional filter subset (e.g., from program/year/author filters)
- * @return array<int, array{id: int, score: float}>
+ * @return array<int, array{id: int, score: float, match_source: string, match_snippet: string}>
  */
 function tfidf_rank_studies_indexed(PDO $pdo, string $query, ?array $candidateIds = null): array
 {
@@ -488,9 +740,20 @@ function tfidf_rank_studies_indexed(PDO $pdo, string $query, ?array $candidateId
         return [];
     }
 
+    if ($candidateIds !== null && empty($candidateIds)) {
+        return [];
+    }
+
+    // Seed or sync precomputed index if empty or missing approved studies
+    $vecCount = (int) $pdo->query('SELECT COUNT(*) FROM study_vectors')->fetchColumn();
+    $idfCount = (int) $pdo->query('SELECT COUNT(*) FROM corpus_idf')->fetchColumn();
+    $approvedCount = (int) $pdo->query("SELECT COUNT(*) FROM studies WHERE review_status = 'approved'")->fetchColumn();
+    if ($approvedCount > 0 && ($vecCount < $approvedCount || $idfCount === 0)) {
+        tfidf_recalculate_corpus($pdo);
+    }
+
     $queryTokens = tfidf_tokenize($query, true, true);
     if (empty($queryTokens)) {
-        // Fallback for domain-stopword-only queries (e.g. "PUP ITECH")
         $all = $pdo->query("SELECT id, title, authors, program, abstract, keywords, extracted_text FROM studies WHERE review_status = 'approved'")->fetchAll();
         $filtered = $candidateIds !== null
             ? array_values(array_filter($all, static fn(array $s): bool => in_array((int) $s['id'], $candidateIds, true)))
@@ -498,17 +761,8 @@ function tfidf_rank_studies_indexed(PDO $pdo, string $query, ?array $candidateId
         return tfidf_rank_studies($filtered, $query, $all);
     }
 
-    // Seed precomputed index on first run if study_vectors or corpus_idf is empty
-    $vecCount = (int) $pdo->query('SELECT COUNT(*) FROM study_vectors')->fetchColumn();
-    $idfCount = (int) $pdo->query('SELECT COUNT(*) FROM corpus_idf')->fetchColumn();
-    if ($vecCount === 0 || $idfCount === 0) {
-        $approvedCount = (int) $pdo->query("SELECT COUNT(*) FROM studies WHERE review_status = 'approved'")->fetchColumn();
-        if ($approvedCount > 0) {
-            tfidf_recalculate_corpus($pdo);
-        }
-    }
-
-    // Load IDF only for query tokens
+    // 1. Compute TF-IDF cosine similarity over precomputed per-field weighted vectors
+    $cosineScores = [];
     $uniqueQ = array_values(array_unique($queryTokens));
     $placeholders = implode(',', array_fill(0, count($uniqueQ), '?'));
     $idfStmt = $pdo->prepare("SELECT token, idf FROM corpus_idf WHERE token IN ({$placeholders})");
@@ -517,62 +771,80 @@ function tfidf_rank_studies_indexed(PDO $pdo, string $query, ?array $candidateId
     foreach ($idfStmt->fetchAll() as $row) {
         $queryIdf[(string) $row['token']] = (float) $row['idf'];
     }
-    if (empty($queryIdf)) {
-        return [];
-    }
 
-    $queryVector = tfidf_vectorize($queryTokens, $queryIdf);
-    if (empty($queryVector)) {
-        return [];
-    }
-
-    // Load full IDF map for document vector magnitudes
-    $allIdf = [];
-    foreach ($pdo->query('SELECT token, idf FROM corpus_idf')->fetchAll() as $row) {
-        $allIdf[(string) $row['token']] = (float) $row['idf'];
-    }
-
-    if ($candidateIds !== null) {
-        if (empty($candidateIds)) {
-            return [];
+    if (!empty($queryIdf)) {
+        $queryVector = tfidf_vectorize($queryTokens, $queryIdf);
+        $queryMag = 0.0;
+        foreach ($queryVector as $val) {
+            $queryMag += $val * $val;
         }
-        $idPlaceholders = implode(',', array_fill(0, count($candidateIds), '?'));
-        $vecStmt = $pdo->prepare("SELECT study_id, tf_json FROM study_vectors WHERE study_id IN ({$idPlaceholders})");
-        $vecStmt->execute(array_values($candidateIds));
-        $vecRows = $vecStmt->fetchAll();
-    } else {
-        $vecRows = $pdo->query('SELECT study_id, tf_json FROM study_vectors')->fetchAll();
+        $queryMag = sqrt($queryMag);
+
+        if ($queryMag > 0.0) {
+            $allIdf = [];
+            foreach ($pdo->query('SELECT token, idf FROM corpus_idf')->fetchAll() as $row) {
+                $allIdf[(string) $row['token']] = (float) $row['idf'];
+            }
+
+            if ($candidateIds !== null) {
+                $idPlaceholders = implode(',', array_fill(0, count($candidateIds), '?'));
+                $vecStmt = $pdo->prepare("SELECT study_id, tf_json FROM study_vectors WHERE study_id IN ({$idPlaceholders})");
+                $vecStmt->execute(array_values($candidateIds));
+                $vecRows = $vecStmt->fetchAll();
+            } else {
+                $vecRows = $pdo->query('SELECT study_id, tf_json FROM study_vectors')->fetchAll();
+            }
+
+            foreach ($vecRows as $row) {
+                $tfMap = json_decode((string) $row['tf_json'], true);
+                if (!is_array($tfMap) || empty($tfMap)) {
+                    continue;
+                }
+                $dot = 0.0;
+                $docMagSq = 0.0;
+                foreach ($tfMap as $tok => $tfVal) {
+                    $w = (float) $tfVal * ($allIdf[$tok] ?? 1.0);
+                    $docMagSq += $w * $w;
+                    if (isset($queryVector[$tok])) {
+                        $dot += $queryVector[$tok] * $w;
+                    }
+                }
+                if ($dot > 0.0 && $docMagSq > 0.0) {
+                    $cosineScores[(int) $row['study_id']] = $dot / ($queryMag * sqrt($docMagSq));
+                }
+            }
+        }
     }
 
-    $queryMag = 0.0;
-    foreach ($queryVector as $val) {
-        $queryMag += $val * $val;
-    }
-    $queryMag = sqrt($queryMag);
-    if ($queryMag <= 0.0) {
-        return [];
+    // 2. Full-document graduated phrase/name scan across Title, Authors/Keywords, Abstract & Full PDF Text
+    if ($candidateIds !== null) {
+        $idPlaceholders = implode(',', array_fill(0, count($candidateIds), '?'));
+        $sStmt = $pdo->prepare(
+            "SELECT id, title, authors, keywords, abstract, extracted_text
+             FROM studies WHERE review_status = 'approved' AND id IN ({$idPlaceholders})"
+        );
+        $sStmt->execute(array_values($candidateIds));
+        $candidateRows = $sStmt->fetchAll();
+    } else {
+        $candidateRows = $pdo->query(
+            "SELECT id, title, authors, keywords, abstract, extracted_text
+             FROM studies WHERE review_status = 'approved'"
+        )->fetchAll();
     }
 
     $results = [];
-    foreach ($vecRows as $row) {
-        $tfMap = json_decode((string) $row['tf_json'], true);
-        if (!is_array($tfMap) || empty($tfMap)) {
-            continue;
-        }
-        $dot = 0.0;
-        $docMagSq = 0.0;
-        foreach ($tfMap as $tok => $tfVal) {
-            $w = (float) $tfVal * ($allIdf[$tok] ?? 1.0);
-            $docMagSq += $w * $w;
-            if (isset($queryVector[$tok])) {
-                $dot += $queryVector[$tok] * $w;
-            }
-        }
-        if ($dot > 0.0 && $docMagSq > 0.0) {
-            $score = $dot / ($queryMag * sqrt($docMagSq));
+    foreach ($candidateRows as $study) {
+        $sid = (int) $study['id'];
+        $cos = $cosineScores[$sid] ?? 0.0;
+        $ft = tfidf_evaluate_fulltext_match($study, $query);
+        $combined = min(1.0, $cos + $ft['phrase_score']);
+
+        if ($combined > 0.0) {
             $results[] = [
-                'id'    => (int) $row['study_id'],
-                'score' => round($score, 4),
+                'id'            => $sid,
+                'score'         => round($combined, 4),
+                'match_source'  => $ft['source'] !== 'none' ? $ft['source'] : 'metadata',
+                'match_snippet' => $ft['snippet'],
             ];
         }
     }

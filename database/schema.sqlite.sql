@@ -5,10 +5,16 @@ PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
+  first_name TEXT NOT NULL DEFAULT '',
+  middle_name TEXT NOT NULL DEFAULT '',
+  last_name TEXT NOT NULL DEFAULT '',
   full_name TEXT NOT NULL,
   student_id TEXT NOT NULL UNIQUE,
   program TEXT NOT NULL DEFAULT 'DIT' CHECK (program IN ('DIT','DCvET','DCET','DEET','DECET','DMET','DOMT','DRET','STAFF')),
   email TEXT NOT NULL UNIQUE,
+  secondary_email TEXT DEFAULT NULL,
+  secondary_email_verified INTEGER NOT NULL DEFAULT 0,
+  pending_secondary_email TEXT DEFAULT NULL,
   password_hash TEXT NOT NULL,
   role TEXT NOT NULL DEFAULT 'student' CHECK (role IN ('student','faculty','admin','super_admin')),
   account_status TEXT NOT NULL DEFAULT 'active' CHECK (account_status IN ('active','pending','suspended')),
@@ -17,6 +23,7 @@ CREATE TABLE IF NOT EXISTS users (
   verify_expires_at INTEGER DEFAULT NULL,
   verify_sent_at INTEGER DEFAULT NULL,
   verify_attempts INTEGER NOT NULL DEFAULT 0,
+  otp_purpose TEXT DEFAULT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -63,6 +70,19 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   target_id INTEGER DEFAULT NULL,
   details TEXT NOT NULL DEFAULT '',
   ip_address TEXT NOT NULL DEFAULT '127.0.0.1',
+  location TEXT NOT NULL DEFAULT 'Unknown',
+  device_info TEXT NOT NULL DEFAULT 'Unknown Device',
+  user_agent TEXT NOT NULL DEFAULT '',
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS role_change_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  changed_by INTEGER DEFAULT NULL REFERENCES users(id) ON DELETE SET NULL,
+  old_role TEXT NOT NULL,
+  new_role TEXT NOT NULL,
+  reason TEXT NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -94,11 +114,14 @@ CREATE TABLE IF NOT EXISTS rate_limits (
 );
 
 -- Indexes matching MySQL schema
+CREATE INDEX IF NOT EXISTS idx_users_secondary_email ON users (secondary_email);
 CREATE INDEX IF NOT EXISTS idx_studies_program_year ON studies (program, year);
 CREATE INDEX IF NOT EXISTS idx_studies_review_status ON studies (review_status);
 CREATE INDEX IF NOT EXISTS idx_requests_user_study ON download_requests (user_id, study_id);
 CREATE INDEX IF NOT EXISTS idx_requests_status ON download_requests (status);
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs (created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_user_created ON audit_logs (user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_role_change_user ON role_change_logs (user_id, created_at);
 
 -- Keep updated_at in sync on UPDATE (parity with MySQL ON UPDATE CURRENT_TIMESTAMP)
 CREATE TRIGGER IF NOT EXISTS trg_studies_updated_at
@@ -117,12 +140,12 @@ BEGIN
   UPDATE system_settings SET updated_at = CURRENT_TIMESTAMP WHERE setting_key = OLD.setting_key;
 END;
 
-INSERT OR IGNORE INTO users (full_name, student_id, program, email, password_hash, role, account_status, email_verified) VALUES
-('Office of the Director', 'ADMIN-0001', 'STAFF', 'director@pup.edu.ph', 'SEED:Admin@2026!', 'super_admin', 'active', 1),
-('Repository Office', 'ADMIN-0002', 'STAFF', 'repo.admin@pup.edu.ph', 'SEED:Admin@2026!', 'admin', 'active', 1),
-('Instr. Marisol D. Payra', 'FAC-00105', 'DIT', 'prof.payra@pup.edu.ph', 'SEED:Faculty@2026!', 'faculty', 'active', 1),
-('Juan M. Dela Cruz', '2024-00128-MN-0', 'DIT', 'juan.delacruz@iskolarngbayan.pup.edu.ph', 'SEED:Student@2026!', 'student', 'active', 1),
-('Angela M. Reyes', '2024-00129-MN-0', 'DCET', 'angela.reyes@iskolarngbayan.pup.edu.ph', 'SEED:Student@2026!', 'student', 'active', 1);
+INSERT OR IGNORE INTO users (first_name, middle_name, last_name, full_name, student_id, program, email, password_hash, role, account_status, email_verified) VALUES
+('Office', 'of the', 'Director', 'Office of the Director', 'ADMIN-0001', 'STAFF', 'director@pup.edu.ph', 'SEED:Admin@2026!', 'super_admin', 'active', 1),
+('Repository', '', 'Librarian', 'Repository Librarian', 'ADMIN-0002', 'STAFF', 'repo.admin@pup.edu.ph', 'SEED:Admin@2026!', 'admin', 'active', 1),
+('Marisol', 'D.', 'Payra', 'Marisol D. Payra', 'FAC-00105', 'DIT', 'prof.payra@pup.edu.ph', 'SEED:Faculty@2026!', 'faculty', 'active', 1),
+('Juan', 'M.', 'Dela Cruz', 'Juan M. Dela Cruz', '2024-00128-MN-0', 'DIT', 'juan.delacruz@iskolarngbayan.pup.edu.ph', 'SEED:Student@2026!', 'student', 'active', 1),
+('Angela', 'M.', 'Reyes', 'Angela M. Reyes', '2024-00129-MN-0', 'DCET', 'angela.reyes@iskolarngbayan.pup.edu.ph', 'SEED:Student@2026!', 'student', 'active', 1);
 
 INSERT OR IGNORE INTO studies (slug, title, authors, year, department, program, abstract, keywords, extracted_text, pdf_filename, file_status, review_status, view_count) VALUES
 ('scholarlocal-tfidf-cosine-repository', 'ScholarLocal: A Web-Based Research Repository with TF-IDF and Cosine Similarity for PUP Institute of Technology Students', 'Baldomero, Kier Justine D., Carlos, Sebastian Paul S., Infante, Psalms D., Magpantay, Sopia Angela M., Saja, Vince Stanley P., Suarez, Elijah Joel P.', 2026, 'PUP Institute of Technology', 'DIT', 'This study develops ScholarLocal, a centralized web-based research repository exclusively for approved PUP Institute of Technology undergraduate capstone and thesis projects. The platform integrates automated PDF text extraction, stop-word removal, stemming, n-grams, TF-IDF vectorization, Cosine Similarity ranking, and Role-Based Access Control (RBAC) with dynamic PDF watermarking.', 'TF-IDF, Cosine Similarity, Research Repository, RBAC, NLP, PUP ITECH', 'TF-IDF vector space model cosine similarity research repository PUP ITECH capstone thesis PDF extraction OCR RBAC watermarking ISO 25010 SUS', 'study-01-scholarlocal-tfidf.pdf', 'available', 'approved', 214),
@@ -138,5 +161,5 @@ INSERT OR IGNORE INTO system_settings (setting_key, setting_value, description) 
 ('public_repository_access', 'enabled', 'Allow visitors to browse approved study metadata and abstracts'),
 ('student_self_registration', 'enabled', 'Accept verified PUP institutional email accounts'),
 ('email_verification_required', 'enabled', 'Require 6-digit PUP email OTP verification for new accounts'),
-('submission_review_required', 'enabled', 'Require administrator approval before publishing new studies'),
+('submission_review_required', 'enabled', 'Require Librarian or Super Admin approval before publishing new studies'),
 ('pdf_watermark_enabled', 'enabled', 'Apply dynamic user-watermarking in the protected PDF viewer');

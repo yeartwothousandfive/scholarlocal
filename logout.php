@@ -3,6 +3,8 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/includes/auth.php';
 
+scholarlocal_send_no_cache_headers();
+
 $user = current_user();
 if ($user) {
     $token = (string) ($_POST['csrf_token'] ?? $_GET['token'] ?? '');

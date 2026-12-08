@@ -29,7 +29,7 @@ function finish_verified_login(array $account): void
     unset($_SESSION['pending_verify_user'], $_SESSION['verify_flash'], $_SESSION['verify_next']);
     $_SESSION['user_id'] = (int) $account['id'];
     $_SESSION['user_role'] = $account['role'];
-    log_audit((int) $account['id'], 'USER_EMAIL_VERIFIED', 'user', (int) $account['id'], 'Verified email address');
+    log_audit((int) $account['id'], 'USER_EMAIL_VERIFIED', 'user', (int) $account['id'], 'Verified institutional email address');
     header('Location: ' . url($next));
     exit;
 }
@@ -49,12 +49,7 @@ if ((int) ($account['email_verified'] ?? 0) === 1 && $account['account_status'] 
     finish_verified_login($account);
 }
 
-// Mask part of the email, e.g. so***@iskolarngbayan.pup.edu.ph
-$emailParts = explode('@', (string) $account['email'], 2);
-$local = $emailParts[0] ?? '';
-$domain = $emailParts[1] ?? '';
-$visiblePrefix = strlen($local) >= 2 ? substr($local, 0, 2) : substr($local, 0, 1);
-$maskedEmail = $visiblePrefix . str_repeat('*', max(3, strlen($local) - strlen($visiblePrefix))) . '@' . $domain;
+$maskedEmail = mask_email((string) $account['email']);
 
 $message = '';
 $messageType = 'error';
@@ -121,7 +116,7 @@ $triesLeft = max(0, VERIFY_MAX_ATTEMPTS - (int) ($account['verify_attempts'] ?? 
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <meta name="description" content="Verify your PUP institutional email address to activate your ScholarLocal account.">
     <meta name="theme-color" content="#800000">
     <title>Verify email · <?= e(APP_NAME) ?></title>
@@ -152,7 +147,7 @@ $triesLeft = max(0, VERIFY_MAX_ATTEMPTS - (int) ($account['verify_attempts'] ?? 
             <p>Enter the 6-digit code we sent to <strong><?= e($maskedEmail) ?></strong>.</p>
         </div>
 
-        <form method="post" action="<?= e(url('verify.php')) ?>" id="verify-form">
+        <form method="post" action="<?= e(url('verify.php')) ?>" id="verify-form" data-otp-form="1">
             <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
             <input type="hidden" name="action" value="verify">
             <input type="hidden" name="code" id="code">
@@ -188,63 +183,6 @@ $triesLeft = max(0, VERIFY_MAX_ATTEMPTS - (int) ($account['verify_attempts'] ?? 
         <p class="security-note">Didn’t get it? Check your spam folder.</p>
     </section>
 </main>
-
-<script>
-(function () {
-    var boxes = Array.prototype.slice.call(document.querySelectorAll('#otp input'));
-    var otp = document.getElementById('otp');
-    var hidden = document.getElementById('code');
-    var btn = document.getElementById('verify-btn');
-
-    function value() { return boxes.map(function (b) { return b.value; }).join(''); }
-    function sync() {
-        boxes.forEach(function (b) { b.classList.toggle('filled', !!b.value); });
-        hidden.value = value();
-        btn.disabled = value().length !== 6;
-    }
-
-    boxes.forEach(function (b, i) {
-        b.addEventListener('input', function () {
-            b.value = b.value.replace(/\D/g, '').slice(-1);
-            otp.classList.remove('error');
-            if (b.value && i < 5) boxes[i + 1].focus();
-            sync();
-        });
-        b.addEventListener('keydown', function (e) {
-            if (e.key === 'Backspace' && !b.value && i > 0) { boxes[i - 1].value = ''; boxes[i - 1].focus(); sync(); }
-            if (e.key === 'ArrowLeft' && i > 0) boxes[i - 1].focus();
-            if (e.key === 'ArrowRight' && i < 5) boxes[i + 1].focus();
-        });
-        b.addEventListener('focus', function () { b.select(); });
-        b.addEventListener('paste', function (e) {
-            e.preventDefault();
-            var d = ((e.clipboardData || window.clipboardData).getData('text') || '').replace(/\D/g, '').slice(0, 6);
-            d.split('').forEach(function (c, k) { boxes[k].value = c; });
-            if (d.length) boxes[Math.min(d.length, 5)].focus();
-            sync();
-        });
-    });
-
-    document.getElementById('verify-form').addEventListener('submit', sync);
-
-    var expiry = document.getElementById('expiry');
-    var resend = document.getElementById('resend');
-    var expiresIn = parseInt(expiry.dataset.seconds, 10) || 0;
-    var resendIn = parseInt(resend.dataset.seconds, 10) || 0;
-
-    function fmt(s) { return Math.floor(s / 60) + ':' + ('0' + (s % 60)).slice(-2); }
-    function paint() {
-        expiry.textContent = expiresIn > 0 ? 'Code expires in ' + fmt(expiresIn) : 'Code expired';
-        resend.disabled = resendIn > 0;
-        resend.textContent = resendIn > 0 ? 'Resend code in ' + resendIn + 's' : 'Resend code';
-    }
-    paint();
-    setInterval(function () {
-        if (expiresIn > 0) expiresIn--;
-        if (resendIn > 0) resendIn--;
-        paint();
-    }, 1000);
-})();
-</script>
+<script src="<?= e(url('assets/js/app.js?v=' . APP_VERSION)) ?>" defer></script>
 </body>
 </html>

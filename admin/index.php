@@ -23,19 +23,22 @@ $noticeType = 'info';
 if (isset($_GET['notice'])) {
     $map = [
         'updated'            => ['Download request status updated.', 'info'],
-        'saved'              => ['Research study saved and indexed for TF-IDF search.', 'info'],
+        'saved'              => ['Research study saved and indexed for full-document TF-IDF search.', 'info'],
         'study_updated'      => ['Research study updated and re-indexed.', 'info'],
         'status_updated'     => ['Study review status updated.', 'info'],
         'deleted'            => ['Research study and attached file removed.', 'info'],
-        'idf_recalculated'   => ['Global corpus TF-IDF vectors and IDF statistics recalculated.', 'info'],
+        'idf_recalculated'   => ['Global corpus full-text extraction and TF-IDF/IDF statistics recalculated.', 'info'],
+        'user_created'       => ['New user account created and activated.', 'info'],
+        'user_exists'        => ['An account with that institutional email or ID already exists.', 'error'],
+        'user_invalid'       => ['Please complete all required account fields with a valid PUP institutional email and password (8+ characters).', 'error'],
         'user_updated'       => ['User account status updated.', 'info'],
         'user_deleted'       => ['User account permanently deleted from the database. They can now register again as a new user.', 'info'],
-        'user_delete_denied' => ['Cannot delete your own account, a missing account, or another super administrator.', 'error'],
+        'user_delete_denied' => ['Cannot delete your own account, a missing account, or another Super Admin.', 'error'],
         'user_delete_failed' => ['Could not delete the user account due to a database error. Please try again.', 'error'],
-        'user_action_denied' => ['Cannot modify your own account or another super administrator.', 'error'],
+        'user_action_denied' => ['Cannot modify your own account or another Super Admin.', 'error'],
         'settings_updated'   => ['System setting updated.', 'info'],
         'csrf_invalid'       => ['Your session expired. Please try that action again.', 'error'],
-        'forbidden'          => ['Super administrator privileges are required for this action.', 'error'],
+        'forbidden'          => ['Super Admin privileges are required for this action.', 'error'],
         'invalid'            => ['Please complete all required fields.', 'error'],
         'pdf_invalid'        => ['Uploaded file is not a valid PDF document.', 'error'],
         'pdf_too_large'      => ['Uploaded PDF exceeds the 20 MB maximum file size.', 'error'],
@@ -45,7 +48,7 @@ if (isset($_GET['notice'])) {
     }
 }
 
-// Handle Super Admin POST actions (user status toggle, permanent user deletion & system settings toggle)
+// Handle Super Admin POST actions (create account, system settings toggle)
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!$isSuper) {
         header('Location: ' . url('admin/index.php?section=overview&notice=forbidden'));
@@ -58,94 +61,68 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     $postAction = (string) ($_POST['action'] ?? '');
 
-    if ($postAction === 'toggle_user') {
-        $targetUserId = (int) ($_POST['user_id'] ?? 0);
-        $newStatus = (string) ($_POST['account_status'] ?? '');
-        if ($targetUserId <= 0 || $targetUserId === (int) $admin['id'] || !in_array($newStatus, ['active', 'suspended'], true)) {
-            header('Location: ' . url('admin/index.php?section=users&notice=user_action_denied'));
+    if ($postAction === 'create_user') {
+        $firstName = trim((string) ($_POST['first_name'] ?? ''));
+        $middleName = trim((string) ($_POST['middle_name'] ?? ''));
+        $lastName = trim((string) ($_POST['last_name'] ?? ''));
+        $studentId = strtoupper(trim((string) ($_POST['student_id'] ?? '')));
+        $program = (string) ($_POST['program'] ?? 'STAFF');
+        $email = strtolower(trim((string) ($_POST['email'] ?? '')));
+        $password = (string) ($_POST['password'] ?? '');
+        $role = (string) ($_POST['role'] ?? 'student');
+
+        $allowedRoles = ['student', 'faculty', 'admin', 'super_admin'];
+        $allowedPrograms = array_merge(array_keys(ITECH_PROGRAMS), ['STAFF']);
+
+        if (
+            mb_strlen($firstName) < 2
+            || mb_strlen($lastName) < 2
+            || mb_strlen($firstName) > 60
+            || mb_strlen($middleName) > 60
+            || mb_strlen($lastName) > 60
+            || mb_strlen($studentId) < 4
+            || mb_strlen($studentId) > 40
+            || !in_array($program, $allowedPrograms, true)
+            || !in_array($role, $allowedRoles, true)
+            || !is_valid_pup_email($email)
+            || strlen($email) > 160
+            || strlen($password) < 8
+        ) {
+            header('Location: ' . url('admin/index.php?section=users&notice=user_invalid'));
             exit;
         }
 
-        $uStmt = $pdo->prepare('SELECT id, role FROM users WHERE id = ? LIMIT 1');
-        $uStmt->execute([$targetUserId]);
-        $targetUser = $uStmt->fetch();
-
-        if (!$targetUser || $targetUser['role'] === 'super_admin') {
-            header('Location: ' . url('admin/index.php?section=users&notice=user_action_denied'));
+        $dup = $pdo->prepare('SELECT id FROM users WHERE email = ? OR student_id = ? LIMIT 1');
+        $dup->execute([$email, $studentId]);
+        if ($dup->fetch()) {
+            header('Location: ' . url('admin/index.php?section=users&notice=user_exists'));
             exit;
         }
 
-        if ($newStatus === 'active') {
-            // Activating a pending/suspended user also marks their email as admin-verified and clears OTP state
-            $pdo->prepare('UPDATE users SET account_status = ?, email_verified = 1, verify_code_hash = NULL, verify_expires_at = NULL, verify_sent_at = NULL, verify_attempts = 0 WHERE id = ?')
-                ->execute([$newStatus, $targetUserId]);
-        } else {
-            $pdo->prepare('UPDATE users SET account_status = ? WHERE id = ?')->execute([$newStatus, $targetUserId]);
-        }
+        $fullName = format_full_name($firstName, $middleName, $lastName);
+        $hash = password_hash($password, PASSWORD_BCRYPT);
 
-        log_audit((int) $admin['id'], 'USER_STATUS_' . strtoupper($newStatus), 'user', $targetUserId);
-        header('Location: ' . url('admin/index.php?section=users&notice=user_updated'));
-        exit;
-    }
-
-    if ($postAction === 'delete_user') {
-        $targetUserId = (int) ($_POST['user_id'] ?? 0);
-        if ($targetUserId <= 0 || $targetUserId === (int) $admin['id']) {
-            header('Location: ' . url('admin/index.php?section=users&notice=user_delete_denied'));
-            exit;
-        }
-
-        $uStmt = $pdo->prepare('SELECT id, full_name, student_id, email, role FROM users WHERE id = ? LIMIT 1');
-        $uStmt->execute([$targetUserId]);
-        $targetUser = $uStmt->fetch();
-
-        if (!$targetUser || $targetUser['role'] === 'super_admin') {
-            header('Location: ' . url('admin/index.php?section=users&notice=user_delete_denied'));
-            exit;
-        }
-
-        $deletedRows = 0;
-        $pdo->beginTransaction();
         try {
-            // Remove dependent download requests and unlink authored/reviewed/audit records
-            $pdo->prepare('DELETE FROM download_requests WHERE user_id = ?')->execute([$targetUserId]);
-            $pdo->prepare('UPDATE studies SET created_by = NULL WHERE created_by = ?')->execute([$targetUserId]);
-            $pdo->prepare('UPDATE download_requests SET reviewed_by = NULL WHERE reviewed_by = ?')->execute([$targetUserId]);
-            $pdo->prepare('UPDATE audit_logs SET user_id = NULL WHERE user_id = ?')->execute([$targetUserId]);
-            // Permanently delete the user record (full_name, student_id, email, password_hash, verification tokens)
-            $delStmt = $pdo->prepare('DELETE FROM users WHERE id = ?');
-            $delStmt->execute([$targetUserId]);
-            $deletedRows = $delStmt->rowCount();
-            $pdo->commit();
+            $ins = $pdo->prepare(
+                'INSERT INTO users (first_name, middle_name, last_name, full_name, student_id, program, email, password_hash, role, account_status, email_verified)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, \'active\', 1)'
+            );
+            $ins->execute([$firstName, $middleName, $lastName, $fullName, $studentId, $program, $email, $hash, $role]);
+            $newId = (int) $pdo->lastInsertId();
+            log_audit(
+                (int) $admin['id'],
+                'ADMIN_USER_CREATED',
+                'user',
+                $newId,
+                sprintf('Created %s account: %s (%s)', role_label($role), $fullName, $email)
+            );
+            header('Location: ' . url('admin/index.php?section=users&notice=user_created'));
+            exit;
         } catch (Throwable $ex) {
-            if ($pdo->inTransaction()) {
-                $pdo->rollBack();
-            }
-            error_log('[ScholarLocal Delete User Error] ' . $ex->getMessage());
-            header('Location: ' . url('admin/index.php?section=users&notice=user_delete_failed'));
+            error_log('[ScholarLocal Create User Error] ' . $ex->getMessage());
+            header('Location: ' . url('admin/index.php?section=users&notice=user_exists'));
             exit;
         }
-
-        if ($deletedRows === 0) {
-            header('Location: ' . url('admin/index.php?section=users&notice=user_delete_failed'));
-            exit;
-        }
-
-        log_audit(
-            (int) $admin['id'],
-            'USER_DELETED',
-            'user',
-            $targetUserId,
-            sprintf(
-                'Deleted %s account: %s (%s, %s)',
-                (string) $targetUser['role'],
-                (string) $targetUser['full_name'],
-                (string) $targetUser['email'],
-                (string) $targetUser['student_id']
-            )
-        );
-        header('Location: ' . url('admin/index.php?section=users&notice=user_deleted'));
-        exit;
     }
 
     if ($postAction === 'toggle_setting') {
@@ -191,17 +168,29 @@ $requests = ($section === 'overview' || $section === 'requests')
     )->fetchAll()
     : [];
 $usersList = ($isSuper && $section === 'users')
-    ? $pdo->query('SELECT id, full_name, student_id, program, email, role, account_status, email_verified, created_at FROM users ORDER BY id DESC')->fetchAll()
+    ? $pdo->query('SELECT id, full_name, student_id, program, email, secondary_email, role, account_status, email_verified, created_at FROM users ORDER BY id DESC')->fetchAll()
     : [];
+
+$userRiskMap = [];
 $pendingUsersCount = 0;
 $suspendedUsersCount = 0;
-foreach ($usersList as $ul) {
-    if ($ul['account_status'] === 'pending') {
-        $pendingUsersCount++;
-    } elseif ($ul['account_status'] === 'suspended') {
-        $suspendedUsersCount++;
+$flaggedUsersCount = 0;
+if (!empty($usersList)) {
+    $userIds = array_map(static fn(array $u): int => (int) $u['id'], $usersList);
+    $userRiskMap = batch_user_risk_summaries($pdo, $userIds);
+    foreach ($usersList as $ul) {
+        if ($ul['account_status'] === 'pending') {
+            $pendingUsersCount++;
+        } elseif ($ul['account_status'] === 'suspended') {
+            $suspendedUsersCount++;
+        }
+        $risk = $userRiskMap[(int) $ul['id']]['risk_level'] ?? 'normal';
+        if ($risk !== 'normal') {
+            $flaggedUsersCount++;
+        }
     }
 }
+
 $settings = ($isSuper && $section === 'settings')
     ? $pdo->query('SELECT * FROM system_settings ORDER BY setting_key ASC')->fetchAll()
     : [];
@@ -227,7 +216,7 @@ $sectionTitles = [
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <meta name="description" content="ScholarLocal Repository Administration Dashboard for PUP Institute of Technology.">
     <meta name="theme-color" content="#800000">
     <title>Administration · <?= e(APP_NAME) ?></title>
@@ -237,19 +226,23 @@ $sectionTitles = [
     <link href="https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;500;600;700&family=Source+Serif+4:opsz,wght@8..60,600;8..60,700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="<?= e(url('assets/css/style.css?v=' . APP_VERSION)) ?>">
 </head>
-<body>
+<body class="has-admin-mobile-nav">
 <a class="skip-link" href="#main-content">Skip to main content</a>
+<div class="admin-drawer-backdrop" id="adminDrawerBackdrop" hidden></div>
 <main class="admin-shell">
-    <aside class="admin-sidebar">
-        <a class="admin-brand" href="<?= e(url('index.php')) ?>">
-            <img class="seal" src="<?= e(url('assets/images/scholarlocal-logo.png')) ?>" alt="ScholarLocal logo" width="48" height="48">
-            <span>
-                <strong>ScholarLocal</strong>
-                <small>Repository Administration</small>
-            </span>
-        </a>
+    <aside class="admin-sidebar" id="adminSidebar" aria-label="Administration sidebar">
+        <div class="admin-sidebar-top">
+            <a class="admin-brand" href="<?= e(url('index.php')) ?>">
+                <img class="seal" src="<?= e(url('assets/images/scholarlocal-logo.png')) ?>" alt="ScholarLocal logo" width="48" height="48">
+                <span>
+                    <strong>ScholarLocal</strong>
+                    <small>Repository Administration</small>
+                </span>
+            </a>
+            <button type="button" class="admin-drawer-close" id="adminDrawerClose" aria-label="Close navigation menu">&times;</button>
+        </div>
         <div class="access-badge">
-            <?= $isSuper ? 'SUPER ADMINISTRATOR' : 'CONTENT ADMINISTRATOR' ?>
+            <?= $isSuper ? 'SUPER ADMINISTRATOR' : 'LIBRARIAN' ?>
         </div>
         <nav class="admin-menu" aria-label="Administration">
             <a class="<?= $section === 'overview' ? 'active' : '' ?>" <?= $section === 'overview' ? 'aria-current="page"' : '' ?> href="<?= e(url('admin/index.php?section=overview')) ?>">Overview</a>
@@ -265,23 +258,29 @@ $sectionTitles = [
                 <a class="<?= $section === 'settings' ? 'active' : '' ?>" <?= $section === 'settings' ? 'aria-current="page"' : '' ?> href="<?= e(url('admin/index.php?section=settings')) ?>">System settings</a>
                 <a class="<?= $section === 'audit' ? 'active' : '' ?>" <?= $section === 'audit' ? 'aria-current="page"' : '' ?> href="<?= e(url('admin/index.php?section=audit')) ?>">Audit logs</a>
             <?php endif; ?>
+            <a href="<?= e(url('account.php')) ?>">Account settings</a>
         </nav>
         <a class="admin-signout" href="<?= e(url('logout.php?token=' . urlencode(csrf_token()))) ?>">Sign out</a>
     </aside>
 
     <section class="admin-content" id="main-content">
         <header class="admin-topbar">
-            <div>
-                <p class="eyebrow maroon"><?= $isSuper ? 'SYSTEM GOVERNANCE' : 'REPOSITORY MANAGEMENT' ?></p>
-                <h1><?= e($sectionTitles[$section] ?? ucfirst($section)) ?></h1>
+            <div class="admin-topbar-left">
+                <button type="button" class="admin-menu-toggle" id="adminDrawerOpen" aria-label="Open navigation menu" aria-controls="adminSidebar" aria-expanded="false">
+                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+                </button>
+                <div>
+                    <p class="eyebrow maroon"><?= $isSuper ? 'SYSTEM GOVERNANCE' : 'LIBRARIAN WORKSPACE' ?></p>
+                    <h1><?= e($sectionTitles[$section] ?? ucfirst($section)) ?></h1>
+                </div>
             </div>
-            <div class="admin-profile">
+            <a class="admin-profile" href="<?= e(url('account.php')) ?>" title="Account Settings">
                 <span>
                     <strong><?= e($admin['full_name']) ?></strong>
-                    <small><?= $isSuper ? 'Super Admin' : 'Content Admin' ?></small>
+                    <small><?= e(role_label($admin['role'])) ?></small>
                 </span>
                 <div><?= e(strtoupper(substr($admin['full_name'], 0, 2))) ?></div>
-            </div>
+            </a>
         </header>
 
         <?php if ($notice !== ''): ?>
@@ -291,9 +290,9 @@ $sectionTitles = [
         <?php if ($section === 'overview'): ?>
             <div class="admin-welcome">
                 <div>
-                    <span><?= $isSuper ? 'Institute-wide access' : "Today's workspace" ?></span>
+                    <span><?= $isSuper ? 'Institute-wide governance' : "Librarian workspace" ?></span>
                     <h2><?= $isSuper ? 'Manage access with confidence.' : 'Keep PUP ITECH scholarship moving forward.' ?></h2>
-                    <p>Review download requests, publish approved studies, and maintain the TF-IDF repository index.</p>
+                    <p>Review download requests, publish approved studies, and maintain the full-document TF-IDF repository index.</p>
                 </div>
                 <a href="<?= e(url('admin/index.php?section=repository')) ?>">Add new study</a>
             </div>
@@ -397,7 +396,7 @@ $sectionTitles = [
             <section class="admin-panel">
                 <div class="panel-heading">
                     <div>
-                        <p class="eyebrow maroon">AUTOMATED TF-IDF INDEXING</p>
+                        <p class="eyebrow maroon">FULL-DOCUMENT TF-IDF INDEXING</p>
                         <h2><?= $editStudy ? 'Edit research study' : 'Publish new research study' ?></h2>
                     </div>
                     <?php if ($editStudy): ?>
@@ -411,8 +410,8 @@ $sectionTitles = [
                     <?php endif; ?>
                     <div class="full pdf-auto-extract-box">
                         <label for="pdfAutoExtractInput">
-                            <strong>Full-Text PDF (Auto-Extract Metadata &amp; Tesseract OCR)</strong>
-                            <small><?= $editStudy && !empty($editStudy['pdf_filename']) ? 'Leave empty to keep ' . e($editStudy['pdf_filename']) . ' — or upload a replacement PDF (max 20 MB)' : 'Upload a digital or scanned PDF (max 20 MB) to automatically run OCR and fill Title, Authors, Program, Year, Keywords, and Abstract. Manual entry serves as fallback.' ?></small>
+                            <strong>Full-Text PDF (All-Pages Auto-Extract &amp; Tesseract OCR)</strong>
+                            <small><?= $editStudy && !empty($editStudy['pdf_filename']) ? 'Leave empty to keep ' . e($editStudy['pdf_filename']) . ' — or upload a replacement PDF (max 20 MB)' : 'Upload a digital or scanned PDF (max 20 MB). The entire document text is indexed so names and terms anywhere inside the PDF are searchable.' ?></small>
                         </label>
                         <input id="pdfAutoExtractInput" name="pdf_file" type="file" accept="application/pdf">
                         <div class="pdf-extract-status" id="pdfExtractStatus" hidden role="status" aria-live="polite"></div>
@@ -469,7 +468,7 @@ $sectionTitles = [
                     <form method="post" action="<?= e(url('api/study-action.php')) ?>">
                         <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
                         <input type="hidden" name="action" value="recalculate_idf">
-                        <button class="outline-button" type="submit">Recalculate Global IDF</button>
+                        <button class="outline-button" type="submit">Re-Index Full PDFs &amp; Global IDF</button>
                     </form>
                 </div>
                 <div class="admin-table-wrap">
@@ -526,17 +525,85 @@ $sectionTitles = [
         <?php endif; ?>
 
         <?php if ($isSuper && $section === 'users'): ?>
+            <!-- Create Account inside Super Admin -->
+            <section class="admin-panel">
+                <details class="collapsible-panel">
+                    <summary class="panel-heading collapsible-summary">
+                        <div>
+                            <p class="eyebrow maroon">PROVISION ACCOUNT</p>
+                            <h2>Create new user, Librarian, or Super Admin</h2>
+                        </div>
+                        <span class="outline-button">+ Create Account</span>
+                    </summary>
+                    <form class="admin-form-grid" method="post" action="<?= e(url('admin/index.php?section=users')) ?>" style="margin-top:16px;">
+                        <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
+                        <input type="hidden" name="action" value="create_user">
+
+                        <label>
+                            First Name
+                            <input name="first_name" type="text" maxlength="60" required placeholder="Juan">
+                        </label>
+                        <label>
+                            Middle Name (optional)
+                            <input name="middle_name" type="text" maxlength="60" placeholder="Mendoza">
+                        </label>
+                        <label>
+                            Last Name
+                            <input name="last_name" type="text" maxlength="60" required placeholder="Dela Cruz">
+                        </label>
+                        <label>
+                            Account Role
+                            <select name="role" required>
+                                <option value="student">Student</option>
+                                <option value="faculty">Faculty</option>
+                                <option value="admin">Librarian</option>
+                                <option value="super_admin">Super Admin</option>
+                            </select>
+                        </label>
+                        <label>
+                            Student / Employee ID
+                            <input name="student_id" type="text" maxlength="40" required placeholder="2026-00001-MN-0 or LIB-0003">
+                        </label>
+                        <label>
+                            Program / Unit
+                            <select name="program" required>
+                                <option value="STAFF">Library / Repository Office</option>
+                                <?php foreach (ITECH_PROGRAMS as $code => $label): ?>
+                                    <option value="<?= e($code) ?>"><?= e($label) ?></option>
+                                <?php endforeach; ?>
+                            </select>
+                        </label>
+                        <label>
+                            PUP Institutional Email
+                            <input name="email" type="email" maxlength="160" required placeholder="name@pup.edu.ph or @iskolarngbayan.pup.edu.ph">
+                        </label>
+                        <label>
+                            Temporary Password
+                            <input name="password" type="password" minlength="8" required placeholder="At least 8 characters">
+                        </label>
+                        <div class="full">
+                            <button class="save-settings" type="submit">Create &amp; Activate Account</button>
+                        </div>
+                    </form>
+                </details>
+            </section>
+
+            <!-- Users Directory (Click user to view Activity Log, Unusual Activity Detection, Role Editor & Actions) -->
             <section class="admin-panel">
                 <div class="panel-heading">
                     <div>
                         <p class="eyebrow maroon">ACCOUNT DIRECTORY</p>
-                        <h2>Institute user &amp; staff accounts (<?= count($usersList) ?>)</h2>
+                        <h2>Users, Librarians &amp; Admins (<?= count($usersList) ?>)</h2>
                     </div>
                 </div>
-                <div class="detail-summary">
+                <p class="settings-help-copy" style="margin-bottom:16px;">
+                    Select any account below to inspect their <strong>Activity Log</strong> (IP address, location, device info, timestamps), review <strong>Unusual Activity Alerts</strong>, edit their role with a reason, or suspend/delete the account.
+                </p>
+                <div class="detail-summary detail-summary-4">
                     <article><strong><?= $activeUsers ?></strong><span>Active accounts</span></article>
                     <article><strong><?= $pendingUsersCount ?></strong><span>Pending verification</span></article>
                     <article><strong><?= $suspendedUsersCount ?></strong><span>Suspended</span></article>
+                    <article><strong><?= $flaggedUsersCount ?></strong><span>Activity alerts</span></article>
                 </div>
                 <div class="admin-table-wrap">
                     <table>
@@ -546,46 +613,47 @@ $sectionTitles = [
                                 <th>Account ID</th>
                                 <th>Program</th>
                                 <th>Role</th>
-                                <th>Verification</th>
                                 <th>Status</th>
-                                <th>Action</th>
+                                <th>Activity Health</th>
+                                <th>Manage</th>
                             </tr>
                         </thead>
                         <tbody>
                             <?php foreach ($usersList as $u): ?>
-                                <?php $isVerified = (int) ($u['email_verified'] ?? 0) === 1; ?>
-                                <tr>
+                                <?php
+                                $uid = (int) $u['id'];
+                                $isVerified = (int) ($u['email_verified'] ?? 0) === 1;
+                                $riskInfo = $userRiskMap[$uid] ?? ['risk_level' => 'normal', 'alert_count' => 0];
+                                $riskLevel = $riskInfo['risk_level'];
+                                $activityUrl = url('admin/user-activity.php?id=' . $uid);
+                                ?>
+                                <tr class="clickable-user-row">
                                     <td>
-                                        <strong><?= e($u['full_name']) ?></strong>
+                                        <strong>
+                                            <a class="user-inspect-link" href="<?= e($activityUrl) ?>"><?= e($u['full_name']) ?></a>
+                                        </strong>
                                         <small><?= e($u['email']) ?></small>
                                     </td>
                                     <td><?= e($u['student_id']) ?></td>
-                                    <td><?= e($u['program']) ?></td>
-                                    <td><?= e(ucfirst(str_replace('_', ' ', $u['role']))) ?></td>
-                                    <td><span class="status <?= $isVerified ? 'approved' : 'pending' ?>"><?= $isVerified ? 'verified' : 'unverified' ?></span></td>
-                                    <td><span class="status <?= e($u['account_status']) ?>"><?= e($u['account_status']) ?></span></td>
+                                    <td><?= e($u['program'] === 'STAFF' ? 'Library / Office' : $u['program']) ?></td>
+                                    <td><span class="role-pill role-<?= e($u['role']) ?>"><?= e(role_label($u['role'])) ?></span></td>
                                     <td>
-                                        <?php if ((int) $u['id'] === (int) $admin['id']): ?>
-                                            <span>Current</span>
-                                        <?php elseif ($u['role'] === 'super_admin'): ?>
-                                            <span>Protected</span>
-                                        <?php else: ?>
-                                            <div class="request-actions">
-                                                <form method="post" action="<?= e(url('admin/index.php?section=users')) ?>">
-                                                    <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
-                                                    <input type="hidden" name="action" value="toggle_user">
-                                                    <input type="hidden" name="user_id" value="<?= (int) $u['id'] ?>">
-                                                    <input type="hidden" name="account_status" value="<?= $u['account_status'] === 'active' ? 'suspended' : 'active' ?>">
-                                                    <button class="<?= $u['account_status'] === 'active' ? 'deny-action' : 'approve-action' ?>" type="submit"><?= $u['account_status'] === 'active' ? 'Suspend' : 'Activate' ?></button>
-                                                </form>
-                                                <form method="post" action="<?= e(url('admin/index.php?section=users')) ?>" data-confirm="Permanently delete <?= e($u['full_name']) ?> (<?= e($u['email']) ?>) from the database? Their name, email, student ID, password, and download requests will be removed so they can register again as new.">
-                                                    <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
-                                                    <input type="hidden" name="action" value="delete_user">
-                                                    <input type="hidden" name="user_id" value="<?= (int) $u['id'] ?>">
-                                                    <button class="deny-action" type="submit">Delete</button>
-                                                </form>
-                                            </div>
+                                        <span class="status <?= e($u['account_status']) ?>"><?= e($u['account_status']) ?></span>
+                                        <?php if (!$isVerified): ?>
+                                            <small>Unverified email</small>
                                         <?php endif; ?>
+                                    </td>
+                                    <td>
+                                        <?php if ($riskLevel === 'suspicious'): ?>
+                                            <span class="status risk-suspicious">Suspicious (<?= (int) $riskInfo['alert_count'] ?>)</span>
+                                        <?php elseif ($riskLevel === 'advisory'): ?>
+                                            <span class="status risk-advisory">Advisory (<?= (int) $riskInfo['alert_count'] ?>)</span>
+                                        <?php else: ?>
+                                            <span class="status approved">Normal</span>
+                                        <?php endif; ?>
+                                    </td>
+                                    <td>
+                                        <a class="table-link-btn" href="<?= e($activityUrl) ?>">Activity &amp; Actions &rsaquo;</a>
                                     </td>
                                 </tr>
                             <?php endforeach; ?>
@@ -605,11 +673,11 @@ $sectionTitles = [
                 </div>
                 <div class="smtp-status-banner <?= $smtpConfigured ? 'ok' : 'warn' ?>" role="status">
                     <?php if ($mailTransport === 'webhook'): ?>
-                        <strong>Email Delivery: Configured (Gmail HTTPS Webhook)</strong> — 6-digit OTP email verification is ready for live registration.
+                        <strong>Email Delivery: Configured (Gmail HTTPS Webhook)</strong> — 6-digit OTP verification, password recovery, and Account Settings OTPs are active.
                     <?php elseif ($mailTransport === 'smtp'): ?>
-                        <strong>Email Delivery: Configured (SMTP)</strong> — 6-digit OTP email verification is ready for live registration.
+                        <strong>Email Delivery: Configured (SMTP)</strong> — 6-digit OTP verification, password recovery, and Account Settings OTPs are active.
                     <?php else: ?>
-                        <strong>Email Delivery: Not Configured</strong> — Set <code>MAIL_WEBHOOK_URL</code> &amp; <code>MAIL_WEBHOOK_SECRET</code> (recommended on Render) or <code>MAIL_HOST</code>, <code>MAIL_PORT</code>, <code>MAIL_USERNAME</code>, <code>MAIL_PASSWORD</code>, and <code>MAIL_FROM_ADDRESS</code> in Environment Variables (or disable <em>Email Verification Required</em> below for testing).
+                        <strong>Email Delivery: Not Configured</strong> — Set <code>MAIL_WEBHOOK_URL</code> &amp; <code>MAIL_WEBHOOK_SECRET</code> (recommended on Render) or <code>MAIL_HOST</code>, <code>MAIL_PORT</code>, <code>MAIL_USERNAME</code>, <code>MAIL_PASSWORD</code>, and <code>MAIL_FROM_ADDRESS</code> in Environment Variables.
                     <?php endif; ?>
                 </div>
                 <div class="settings-list">
@@ -651,9 +719,9 @@ $sectionTitles = [
                                 <th>Timestamp</th>
                                 <th>Actor</th>
                                 <th>Action</th>
-                                <th>Target</th>
                                 <th>Details</th>
-                                <th>IP</th>
+                                <th>IP &amp; Location</th>
+                                <th>Device</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -664,13 +732,25 @@ $sectionTitles = [
                                     <tr>
                                         <td><?= e(date('M j, Y g:i A', strtotime((string) $log['created_at']))) ?></td>
                                         <td>
-                                            <strong><?= e($log['full_name'] ?: 'System / Deleted User') ?></strong>
+                                            <?php if (!empty($log['user_id'])): ?>
+                                                <strong><a class="user-inspect-link" href="<?= e(url('admin/user-activity.php?id=' . (int) $log['user_id'])) ?>"><?= e($log['full_name'] ?: 'User #' . (int) $log['user_id']) ?></a></strong>
+                                            <?php else: ?>
+                                                <strong>System / Deleted User</strong>
+                                            <?php endif; ?>
                                             <?php if (!empty($log['email'])): ?><small><?= e($log['email']) ?></small><?php endif; ?>
                                         </td>
                                         <td><span class="status"><?= e($log['action']) ?></span></td>
-                                        <td><?= e($log['target_type'] . ($log['target_id'] ? ' #' . $log['target_id'] : '')) ?></td>
-                                        <td><?= e($log['details']) ?></td>
-                                        <td><?= e($log['ip_address']) ?></td>
+                                        <td>
+                                            <?= e($log['details']) ?>
+                                            <?php if (!empty($log['target_type'])): ?>
+                                                <small><?= e($log['target_type'] . ($log['target_id'] ? ' #' . $log['target_id'] : '')) ?></small>
+                                            <?php endif; ?>
+                                        </td>
+                                        <td>
+                                            <strong><?= e($log['ip_address']) ?></strong>
+                                            <small><?= e($log['location'] ?? 'Unknown') ?></small>
+                                        </td>
+                                        <td><?= e($log['device_info'] ?? 'Unknown Device') ?></td>
                                     </tr>
                                 <?php endforeach; ?>
                             <?php endif; ?>
@@ -681,6 +761,33 @@ $sectionTitles = [
         <?php endif; ?>
     </section>
 </main>
+
+<!-- Native-app mobile bottom navigation bar for Admin Panel -->
+<nav class="mobile-bottom-nav admin-bottom-nav" aria-label="Admin mobile navigation">
+    <a class="<?= $section === 'overview' ? 'active' : '' ?>" href="<?= e(url('admin/index.php?section=overview')) ?>">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+        <span>Overview</span>
+    </a>
+    <a class="<?= $section === 'requests' ? 'active' : '' ?>" href="<?= e(url('admin/index.php?section=requests')) ?>">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 3v12m-5-5 5 5 5-5M5 21h14"/></svg>
+        <span>Requests</span>
+    </a>
+    <a class="<?= $section === 'repository' ? 'active' : '' ?>" href="<?= e(url('admin/index.php?section=repository')) ?>">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H11v16H6.5A2.5 2.5 0 0 0 4 21.5z"/><path d="M20 5.5A2.5 2.5 0 0 0 17.5 3H13v16h4.5a2.5 2.5 0 0 1 2.5 2.5z"/></svg>
+        <span>Studies</span>
+    </a>
+    <?php if ($isSuper): ?>
+        <a class="<?= $section === 'users' ? 'active' : '' ?>" href="<?= e(url('admin/index.php?section=users')) ?>">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="9" cy="8" r="4"/><path d="M2 21a7 7 0 0 1 14 0"/><circle cx="17" cy="9" r="3"/><path d="M22 21a5 5 0 0 0-5-5"/></svg>
+            <span>Users</span>
+        </a>
+    <?php endif; ?>
+    <button type="button" class="mobile-nav-more-btn" data-open-admin-drawer="1">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+        <span>Menu</span>
+    </button>
+</nav>
+
 <script src="<?= e(url('assets/js/app.js?v=' . APP_VERSION)) ?>" defer></script>
 </body>
 </html>

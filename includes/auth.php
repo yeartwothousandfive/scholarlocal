@@ -4,6 +4,7 @@ declare(strict_types=1);
 require_once __DIR__ . '/security.php';
 require_once __DIR__ . '/db.php';
 require_once __DIR__ . '/settings.php';
+require_once __DIR__ . '/activity.php';
 
 if (session_status() === PHP_SESSION_NONE) {
     $isHttps = scholarlocal_is_https();
@@ -30,6 +31,49 @@ function url(string $path = ''): string
 }
 
 /**
+ * Human-readable display label for internal role values.
+ * Maps 'admin' to 'Librarian' per institutional terminology.
+ */
+function role_label(string $role): string
+{
+    return match ($role) {
+        'super_admin' => 'Super Admin',
+        'admin'       => 'Librarian',
+        'faculty'     => 'Faculty',
+        'student'     => 'Student',
+        default       => ucfirst(str_replace('_', ' ', $role)),
+    };
+}
+
+/**
+ * Formats separate First, Middle (optional), and Last names into a clean full name.
+ */
+function format_full_name(string $firstName, string $middleName, string $lastName): string
+{
+    $parts = array_filter([
+        trim($firstName),
+        trim($middleName),
+        trim($lastName),
+    ], static fn(string $v): bool => $v !== '');
+    return mb_substr(implode(' ', $parts), 0, 160);
+}
+
+/**
+ * Masks an email address for display (e.g. ju***@iskolarngbayan.pup.edu.ph).
+ */
+function mask_email(string $email): string
+{
+    $emailParts = explode('@', trim($email), 2);
+    $local = $emailParts[0] ?? '';
+    $domain = $emailParts[1] ?? '';
+    if ($domain === '') {
+        return '***';
+    }
+    $visiblePrefix = strlen($local) >= 2 ? substr($local, 0, 2) : substr($local, 0, 1);
+    return $visiblePrefix . str_repeat('*', max(3, strlen($local) - strlen($visiblePrefix))) . '@' . $domain;
+}
+
+/**
  * Validates a relative internal redirect target to prevent open-redirect vulnerabilities.
  */
 function safe_redirect_path(?string $target, string $fallback = 'index.php'): string
@@ -38,7 +82,6 @@ function safe_redirect_path(?string $target, string $fallback = 'index.php'): st
     if ($target === '') {
         return $fallback;
     }
-    // Reject absolute URLs, protocol-relative URLs, or control characters
     if (
         str_contains($target, '://')
         || str_starts_with($target, '//')
@@ -79,7 +122,12 @@ function current_user(bool $refresh = false): ?array
     }
 
     $pdo = get_db();
-    $stmt = $pdo->prepare('SELECT id, full_name, student_id, program, email, role, account_status, email_verified FROM users WHERE id = ? LIMIT 1');
+    $stmt = $pdo->prepare(
+        'SELECT id, first_name, middle_name, last_name, full_name, student_id, program, email,
+                secondary_email, secondary_email_verified, pending_secondary_email,
+                role, account_status, email_verified, created_at
+         FROM users WHERE id = ? LIMIT 1'
+    );
     $stmt->execute([(int) $_SESSION['user_id']]);
     $row = $stmt->fetch();
 
@@ -89,6 +137,9 @@ function current_user(bool $refresh = false): ?array
         $user = null;
         return null;
     }
+
+    // Keep session role synchronized immediately if a Super Admin edited the user's role
+    $_SESSION['user_role'] = $row['role'];
 
     $cached = true;
     $user = $row;
@@ -145,11 +196,26 @@ function log_audit(?int $userId, string $action, string $targetType = '', ?int $
 {
     try {
         $pdo = get_db();
-        $stmt = $pdo->prepare(
-            'INSERT INTO audit_logs (user_id, action, target_type, target_id, details, ip_address) VALUES (?, ?, ?, ?, ?, ?)'
-        );
         $ip = scholarlocal_client_ip();
-        $stmt->execute([$userId, substr($action, 0, 80), substr($targetType, 0, 40), $targetId, mb_substr($details, 0, 255), $ip]);
+        $location = scholarlocal_resolve_location($ip);
+        $ua = mb_substr(trim((string) ($_SERVER['HTTP_USER_AGENT'] ?? '')), 0, 255);
+        $deviceInfo = scholarlocal_parse_device_info($ua);
+
+        $stmt = $pdo->prepare(
+            'INSERT INTO audit_logs (user_id, action, target_type, target_id, details, ip_address, location, device_info, user_agent)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        );
+        $stmt->execute([
+            $userId,
+            substr($action, 0, 80),
+            substr($targetType, 0, 40),
+            $targetId,
+            mb_substr($details, 0, 500),
+            $ip,
+            $location,
+            $deviceInfo,
+            $ua,
+        ]);
     } catch (Throwable $ex) {
         // Non-fatal audit logging
     }

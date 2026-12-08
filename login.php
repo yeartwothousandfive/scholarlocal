@@ -16,16 +16,24 @@ $next = safe_redirect_path((string) ($_GET['next'] ?? $_POST['next'] ?? ''), 'in
 $message = '';
 $messageType = 'error';
 
-if (isset($_GET['notice']) && $_GET['notice'] === 'suspended') {
-    $message = 'This account has been suspended. Contact the repository office.';
+if (isset($_GET['notice'])) {
+    if ($_GET['notice'] === 'suspended') {
+        $message = 'This account has been suspended. Contact the repository office.';
+    } elseif ($_GET['notice'] === 'password_reset') {
+        $message = 'Your password has been reset. You can now sign in with your new password.';
+        $messageType = 'success';
+    }
 }
 
 // Preserve form inputs across validation errors
 $form = [
-    'full_name'  => '',
-    'student_id' => '',
-    'program'    => '',
-    'email'      => '',
+    'first_name'   => '',
+    'middle_name'  => '',
+    'last_name'    => '',
+    'account_type' => 'student',
+    'student_id'   => '',
+    'program'      => '',
+    'email'        => '',
 ];
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -41,19 +49,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $message = 'Self-registration is currently disabled by the repository administrator.';
             } else {
                 $mode = 'register';
-                $form['full_name'] = trim((string) ($_POST['full_name'] ?? ''));
+                $form['first_name'] = trim((string) ($_POST['first_name'] ?? ''));
+                $form['middle_name'] = trim((string) ($_POST['middle_name'] ?? ''));
+                $form['last_name'] = trim((string) ($_POST['last_name'] ?? ''));
+                $rawType = strtolower(trim((string) ($_POST['account_type'] ?? 'student')));
+                $form['account_type'] = in_array($rawType, ['student', 'faculty'], true) ? $rawType : 'student';
                 $form['student_id'] = strtoupper(trim((string) ($_POST['student_id'] ?? '')));
                 $form['program'] = (string) ($_POST['program'] ?? '');
                 $form['email'] = strtolower(trim((string) ($_POST['email'] ?? '')));
                 $password = (string) ($_POST['password'] ?? '');
                 $consent = !empty($_POST['privacy_consent']);
+                $fullName = format_full_name($form['first_name'], $form['middle_name'], $form['last_name']);
 
-                if (mb_strlen($form['full_name']) < 3 || mb_strlen($form['student_id']) < 5) {
-                    $message = 'Enter your full name and valid PUP student/faculty ID.';
-                } elseif (mb_strlen($form['full_name']) > 120) {
-                    $message = 'Full name must be 120 characters or fewer.';
-                } elseif (mb_strlen($form['student_id']) > 40) {
-                    $message = 'Student/faculty ID must be 40 characters or fewer.';
+                if (mb_strlen($form['first_name']) < 2 || mb_strlen($form['last_name']) < 2) {
+                    $message = 'Enter your first name and last name (at least 2 characters each).';
+                } elseif (
+                    mb_strlen($form['first_name']) > 60
+                    || mb_strlen($form['middle_name']) > 60
+                    || mb_strlen($form['last_name']) > 60
+                ) {
+                    $message = 'First, middle, and last names must each be 60 characters or fewer.';
+                } elseif (mb_strlen($form['student_id']) < 5 || mb_strlen($form['student_id']) > 40) {
+                    $message = $form['account_type'] === 'faculty'
+                        ? 'Enter a valid PUP faculty ID (5 to 40 characters).'
+                        : 'Enter a valid PUP student number (5 to 40 characters).';
                 } elseif (!array_key_exists($form['program'], ITECH_PROGRAMS)) {
                     $message = 'Select your diploma program.';
                 } elseif (!is_valid_pup_email($form['email']) || strlen($form['email']) > 160) {
@@ -88,9 +107,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     }
 
                     if (!empty($matches) && $reusablePendingId === null) {
-                        $message = 'An account with that email or student/faculty ID already exists.';
+                        $message = 'An account with that institutional email or student/faculty ID already exists.';
                     } else {
-                        $role = str_ends_with($form['email'], '@pup.edu.ph') ? 'faculty' : 'student';
+                        $role = $form['account_type']; // Strictly 'student' or 'faculty'
                         $hash = password_hash($password, PASSWORD_BCRYPT);
                         $initialStatus = $verifyRequired ? 'pending' : 'active';
                         $initialVerified = $verifyRequired ? 0 : 1;
@@ -99,11 +118,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             if ($reusablePendingId !== null) {
                                 $upd = $pdo->prepare(
                                     'UPDATE users
-                                     SET full_name = ?, program = ?, password_hash = ?, role = ?, account_status = ?, email_verified = ?
+                                     SET first_name = ?, middle_name = ?, last_name = ?, full_name = ?, program = ?, password_hash = ?, role = ?, account_status = ?, email_verified = ?
                                      WHERE id = ? AND account_status = \'pending\' AND email_verified = 0'
                                 );
                                 $upd->execute([
-                                    $form['full_name'],
+                                    $form['first_name'],
+                                    $form['middle_name'],
+                                    $form['last_name'],
+                                    $fullName,
                                     $form['program'],
                                     $hash,
                                     $role,
@@ -115,10 +137,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 log_audit($newId, 'USER_REGISTRATION_RETRIED', 'user', $newId, "Retried unverified {$role} registration (status={$initialStatus})");
                             } else {
                                 $stmt = $pdo->prepare(
-                                    'INSERT INTO users (full_name, student_id, program, email, password_hash, role, account_status, email_verified) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+                                    'INSERT INTO users (first_name, middle_name, last_name, full_name, student_id, program, email, password_hash, role, account_status, email_verified)
+                                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
                                 );
                                 $stmt->execute([
-                                    $form['full_name'],
+                                    $form['first_name'],
+                                    $form['middle_name'],
+                                    $form['last_name'],
+                                    $fullName,
                                     $form['student_id'],
                                     $form['program'],
                                     $form['email'],
@@ -135,7 +161,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 $sent = send_verification_code($pdo, [
                                     'id'        => $newId,
                                     'email'     => $form['email'],
-                                    'full_name' => $form['full_name'],
+                                    'full_name' => $fullName,
                                 ]);
                                 $_SESSION['pending_verify_user'] = $newId;
                                 $_SESSION['verify_next'] = $next;
@@ -163,11 +189,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if ($form['email'] === '' || $password === '') {
                 $message = 'Enter your institutional email and password.';
             } else {
+                // Explicitly prevent signing in with a secondary recovery email
+                $secStmt = $pdo->prepare('SELECT id FROM users WHERE secondary_email = ? LIMIT 1');
+                $secStmt->execute([$form['email']]);
+                $isSecondary = (bool) $secStmt->fetch();
+
                 $stmt = $pdo->prepare('SELECT * FROM users WHERE email = ? LIMIT 1');
                 $stmt->execute([$form['email']]);
                 $found = $stmt->fetch();
 
-                if (!$found || !verify_user_password($pdo, $found, $password)) {
+                if (!$found && $isSecondary) {
+                    $message = 'Secondary emails are for OTP codes and password recovery only. Please sign in using your PUP institutional email.';
+                } elseif (!$found || !verify_user_password($pdo, $found, $password)) {
+                    if ($found) {
+                        log_audit((int) $found['id'], 'LOGIN_FAILED', 'user', (int) $found['id'], 'Incorrect password on student/faculty portal');
+                    }
                     $message = 'The email or password is incorrect.';
                 } elseif (
                     $found['account_status'] === 'pending'
@@ -195,7 +231,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     session_regenerate_id(true);
                     $_SESSION['user_id'] = (int) $found['id'];
                     $_SESSION['user_role'] = $found['role'];
-                    log_audit((int) $found['id'], 'USER_LOGIN', 'user', (int) $found['id'], 'Signed in via student/faculty portal');
+                    log_audit((int) $found['id'], 'USER_LOGIN', 'user', (int) $found['id'], 'Signed in via institutional portal');
                     header('Location: ' . url($next));
                     exit;
                 }
@@ -208,7 +244,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <meta name="description" content="Sign in or register for ScholarLocal, the PUP Institute of Technology research repository.">
     <meta name="theme-color" content="#800000">
     <title><?= $mode === 'register' ? 'Register' : 'Sign in' ?> · <?= e(APP_NAME) ?></title>
@@ -224,7 +260,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     <div class="watermark">
         <img class="seal seal-large" src="<?= e(url('assets/images/scholarlocal-logo.png')) ?>" alt="" aria-hidden="true">
     </div>
-    <section class="auth-card">
+    <section class="auth-card<?= $mode === 'register' ? ' auth-card-wide' : '' ?>">
         <a class="auth-brand" href="<?= e(url('index.php')) ?>">
             <img class="seal" src="<?= e(url('assets/images/scholarlocal-logo.png')) ?>" alt="ScholarLocal logo" width="48" height="48">
             <span>
@@ -240,8 +276,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 <?= $user
                     ? 'Signed in as ' . e($user['full_name']) . '.'
                     : ($mode === 'login'
-                        ? 'Sign in to view full PDFs and track download requests.'
-                        : 'Register using your PUP institutional credentials.') ?>
+                        ? 'Sign in with your PUP institutional email to view full PDFs and track download requests.'
+                        : 'Register as a PUP ITECH student or faculty member.') ?>
             </p>
         </div>
 
@@ -249,10 +285,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             <div class="signed-in-card">
                 <div>
                     <strong><?= e($user['full_name']) ?></strong>
-                    <span><?= e($user['student_id']) ?> &middot; <?= e($user['program']) ?> (<?= e(ucfirst($user['role'])) ?>)</span>
+                    <span><?= e($user['student_id']) ?> &middot; <?= e($user['program']) ?> (<?= e(role_label($user['role'])) ?>)</span>
                     <small><?= e($user['email']) ?></small>
                 </div>
-                <a class="auth-submit" href="<?= e(url('account.php')) ?>">My Account &amp; Download Requests</a>
+                <a class="auth-submit" href="<?= e(url('account.php')) ?>">My Account &amp; Settings</a>
                 <?php if (is_admin($user)): ?>
                     <a class="auth-submit" href="<?= e(url('admin/index.php')) ?>">Open Admin Dashboard</a>
                 <?php endif; ?>
@@ -265,18 +301,44 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 <input type="hidden" name="next" value="<?= e($next) ?>">
 
                 <?php if ($mode === 'register'): ?>
+                    <div class="role-toggle-group" role="radiogroup" aria-label="Account type">
+                        <span class="role-toggle-label">I am signing up as</span>
+                        <div class="segmented-toggle" id="signupRoleToggle">
+                            <input type="radio" id="roleStudent" name="account_type" value="student" <?= $form['account_type'] === 'student' ? 'checked' : '' ?>>
+                            <label for="roleStudent">Student</label>
+                            <input type="radio" id="roleFaculty" name="account_type" value="faculty" <?= $form['account_type'] === 'faculty' ? 'checked' : '' ?>>
+                            <label for="roleFaculty">Faculty</label>
+                        </div>
+                    </div>
+
+                    <div class="name-fields-grid">
+                        <label>
+                            <span>First name</span>
+                            <div class="field">
+                                <input name="first_name" maxlength="60" autocomplete="given-name" value="<?= e($form['first_name']) ?>" placeholder="Juan" required>
+                            </div>
+                        </label>
+                        <label>
+                            <span>Middle name <small class="optional-tag">(optional)</small></span>
+                            <div class="field">
+                                <input name="middle_name" maxlength="60" autocomplete="additional-name" value="<?= e($form['middle_name']) ?>" placeholder="Mendoza">
+                            </div>
+                        </label>
+                        <label class="name-last">
+                            <span>Last name</span>
+                            <div class="field">
+                                <input name="last_name" maxlength="60" autocomplete="family-name" value="<?= e($form['last_name']) ?>" placeholder="Dela Cruz" required>
+                            </div>
+                        </label>
+                    </div>
+
                     <label>
-                        <span>Full name</span>
+                        <span id="signupIdLabel"><?= $form['account_type'] === 'faculty' ? 'Faculty ID' : 'Student Number' ?></span>
                         <div class="field">
-                            <input name="full_name" maxlength="120" autocomplete="name" value="<?= e($form['full_name']) ?>" placeholder="Juan M. Dela Cruz" required>
+                            <input id="signupIdInput" name="student_id" maxlength="40" value="<?= e($form['student_id']) ?>" placeholder="<?= $form['account_type'] === 'faculty' ? 'FAC-00105' : '2024-00000-MN-0' ?>" required>
                         </div>
                     </label>
-                    <label>
-                        <span>Student / Faculty ID</span>
-                        <div class="field">
-                            <input name="student_id" maxlength="40" value="<?= e($form['student_id']) ?>" placeholder="2024-00000-MN-0" required>
-                        </div>
-                    </label>
+
                     <label>
                         <span>Diploma program</span>
                         <div class="field">
@@ -293,12 +355,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 <label>
                     <span>Institutional email</span>
                     <div class="field">
-                        <input name="email" type="email" maxlength="160" autocomplete="email" value="<?= e($form['email']) ?>" placeholder="name@iskolarngbayan.pup.edu.ph" required>
+                        <input id="signupEmailInput" name="email" type="email" maxlength="160" autocomplete="email" value="<?= e($form['email']) ?>" placeholder="<?= ($mode === 'register' && $form['account_type'] === 'faculty') ? 'name@pup.edu.ph' : 'name@iskolarngbayan.pup.edu.ph' ?>" required>
                     </div>
                 </label>
 
                 <label>
-                    <span>Password</span>
+                    <span class="label-row">
+                        <span>Password</span>
+                        <?php if ($mode === 'login'): ?>
+                            <a class="inline-forgot-link" href="<?= e(url('forgot-password.php')) ?>">Forgot password?</a>
+                        <?php endif; ?>
+                    </span>
                     <div class="field">
                         <input name="password" type="password" minlength="8" autocomplete="<?= $mode === 'login' ? 'current-password' : 'new-password' ?>" placeholder="At least 8 characters" required>
                         <button type="button" class="toggle-password" aria-label="Show password" aria-pressed="false">
@@ -349,26 +416,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     <a href="<?= e(url('login.php?mode=login' . ($next !== 'index.php' ? '&next=' . urlencode($next) : ''))) ?>">Return to sign in</a>
                     <span>&middot;</span>
                 <?php endif; ?>
-                <a href="<?= e(url('admin/login.php')) ?>">Repository staff portal</a>
+                <a href="<?= e(url('admin/login.php')) ?>">Librarian &amp; Admin portal</a>
             </div>
         <?php endif; ?>
 
-        <p class="security-note">Student sessions and repository staff access are kept separate.</p>
+        <p class="security-note">Student/Faculty sessions and Librarian/Admin access are kept separate.</p>
     </section>
 </main>
-
-<script>
-document.querySelectorAll('.toggle-password').forEach(function (btn) {
-    btn.addEventListener('click', function () {
-        var input = btn.parentElement.querySelector('input');
-        var show = input.type === 'password';
-        input.type = show ? 'text' : 'password';
-        btn.setAttribute('aria-pressed', show ? 'true' : 'false');
-        btn.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
-        btn.querySelector('.icon-eye').style.display = show ? 'none' : '';
-        btn.querySelector('.icon-eye-off').style.display = show ? '' : 'none';
-    });
-});
-</script>
+<script src="<?= e(url('assets/js/app.js?v=' . APP_VERSION)) ?>" defer></script>
 </body>
 </html>

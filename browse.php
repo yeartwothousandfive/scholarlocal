@@ -19,7 +19,6 @@ if (!in_array($sort, ['relevance', 'newest', 'views'], true)) {
     $sort = 'relevance';
 }
 
-// Support both single select (?year=2025 or ?program=DIT) and checkbox arrays (?years[]=... & ?programs[]=...)
 $selectedYears = [];
 if (!empty($_GET['year']) && is_string($_GET['year'])) {
     $selectedYears[] = (string) $_GET['year'];
@@ -85,8 +84,9 @@ $filtered = array_values(array_filter($allStudies, static function (array $s) us
     return true;
 }));
 
-// Apply TF-IDF + Cosine Similarity ranking using global corpus IDF
+// Apply Full-Document TF-IDF + Cosine Similarity + Full-Text Phrase/Name Matching
 $scoreById = [];
+$matchInfoById = [];
 if ($query !== '') {
     $candidateIds = array_map(static fn(array $s): int => (int) $s['id'], $filtered);
     $ranked = tfidf_rank_studies_indexed($pdo, $query, $candidateIds);
@@ -99,6 +99,10 @@ if ($query !== '') {
         $idKey = (string) $match['id'];
         if (isset($byId[$idKey])) {
             $scoreById[$idKey] = $match['score'];
+            $matchInfoById[$idKey] = [
+                'source'  => (string) ($match['match_source'] ?? 'metadata'),
+                'snippet' => (string) ($match['match_snippet'] ?? ''),
+            ];
             $visibleStudies[] = $byId[$idKey];
         }
     }
@@ -112,7 +116,6 @@ if ($sort === 'newest') {
     usort($visibleStudies, static fn(array $a, array $b): int => ((int) $b['view_count'] <=> (int) $a['view_count']) ?: ((int) $b['year'] <=> (int) $a['year']));
 }
 
-// Helper URL to clear author filter while preserving other active filters
 $clearAuthorParams = [];
 if ($query !== '') {
     $clearAuthorParams['q'] = $query;
@@ -127,6 +130,26 @@ if ($sort !== 'relevance') {
     $clearAuthorParams['sort'] = $sort;
 }
 $clearAuthorUrl = url('browse.php' . (!empty($clearAuthorParams) ? '?' . http_build_query($clearAuthorParams) : ''));
+
+$activeFilterCount = count($selectedYears) + count($selectedPrograms);
+
+/**
+ * Safely highlights matched query terms inside an escaped snippet.
+ */
+function highlight_snippet_html(string $snippet, string $query): string
+{
+    $escaped = e($snippet);
+    $words = array_values(array_filter(
+        preg_split('/\s+/', trim($query)) ?: [],
+        static fn(string $w): bool => mb_strlen($w, 'UTF-8') >= 2
+    ));
+    if (empty($words)) {
+        return $escaped;
+    }
+    $patterns = array_map(static fn(string $w): string => preg_quote(e($w), '/'), $words);
+    $regex = '/(' . implode('|', $patterns) . ')/iu';
+    return preg_replace($regex, '<mark>$1</mark>', $escaped) ?? $escaped;
+}
 
 $pageTitle = ($query !== '' ? "Results for \"$query\" · " : 'Browse Studies · ') . APP_NAME;
 $activeNav = 'browse';
@@ -143,14 +166,24 @@ require __DIR__ . '/includes/header.php';
                 <?php if ($authorFilter !== ''): ?><input type="hidden" name="author" value="<?= e($authorFilter) ?>"><?php endif; ?>
                 <input type="hidden" name="sort" value="<?= e($sort) ?>">
                 <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>
-                <input name="q" type="search" value="<?= e($query) ?>" placeholder="Search by title, author, keyword, or abstract" aria-label="Search repository">
+                <input name="q" type="search" value="<?= e($query) ?>" placeholder="Search titles, authors, names, or text inside full PDFs" aria-label="Search repository">
                 <button type="submit">Search</button>
             </form>
         </div>
     </section>
 
     <div class="content-wrap results-layout">
-        <aside class="filter-sidebar">
+        <div class="mobile-filter-bar">
+            <button type="button" class="outline-button mobile-filter-toggle" id="mobileFilterToggle" aria-expanded="false" aria-controls="filterSidebar">
+                <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M7 12h10M10 18h4"/></svg>
+                Filters<?= $activeFilterCount > 0 ? ' (' . $activeFilterCount . ')' : '' ?>
+            </button>
+            <?php if ($activeFilterCount > 0 || $query !== '' || $authorFilter !== ''): ?>
+                <a class="mobile-filter-clear" href="<?= e(url('browse.php')) ?>">Reset all</a>
+            <?php endif; ?>
+        </div>
+
+        <aside class="filter-sidebar" id="filterSidebar">
             <form id="browseFilterForm" action="<?= e(url('browse.php')) ?>" method="get">
                 <?php if ($query !== ''): ?>
                     <input type="hidden" name="q" value="<?= e($query) ?>">
@@ -195,7 +228,7 @@ require __DIR__ . '/includes/header.php';
                     <h2><?= $query !== '' ? 'Results for “' . e($query) . '”' : 'All research studies' ?></h2>
                     <span>
                         <?= count($visibleStudies) ?> <?= count($visibleStudies) === 1 ? 'study' : 'studies' ?>
-                        <?= $query !== '' ? 'ranked by TF-IDF cosine similarity' : 'in the approved archive' ?>
+                        <?= $query !== '' ? 'ranked by full-document TF-IDF cosine similarity' : 'in the approved archive' ?>
                     </span>
                     <?php if ($authorFilter !== ''): ?>
                         <div class="active-filter-bar">
@@ -224,15 +257,21 @@ require __DIR__ . '/includes/header.php';
                 <div class="search-empty">
                     <svg aria-hidden="true" width="27" height="27" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>
                     <strong>No matching studies found</strong>
-                    <span>Try broader keywords, fewer filters, or a different research topic.</span>
+                    <span>Try broader keywords, a name mentioned in a study, fewer filters, or a different research topic.</span>
                 </div>
             <?php else: ?>
                 <?php foreach ($visibleStudies as $study): ?>
-                    <?php $idKey = (string) $study['id']; ?>
+                    <?php
+                    $idKey = (string) $study['id'];
+                    $matchInfo = $matchInfoById[$idKey] ?? null;
+                    ?>
                     <article class="result-card">
                         <div class="result-meta">
                             <span><?= e(ITECH_PROGRAMS[$study['program']] ?? $study['program']) ?></span>
                             <span class="year-badge"><?= (int) $study['year'] ?></span>
+                            <?php if ($matchInfo && $matchInfo['source'] === 'full_text'): ?>
+                                <span class="fulltext-badge">Matched in full PDF</span>
+                            <?php endif; ?>
                             <?php if (isset($scoreById[$idKey])): ?>
                                 <span class="similarity-badge"><?= (int) round($scoreById[$idKey] * 100) ?>% relevance</span>
                             <?php endif; ?>
@@ -240,6 +279,12 @@ require __DIR__ . '/includes/header.php';
                         <h3><?= e($study['title']) ?></h3>
                         <p class="authors">By <?= e($study['authors']) ?></p>
                         <p class="abstract"><?= e($study['abstract']) ?></p>
+                        <?php if ($matchInfo && $matchInfo['snippet'] !== ''): ?>
+                            <div class="fulltext-snippet">
+                                <small>Document excerpt:</small>
+                                <p><?= highlight_snippet_html($matchInfo['snippet'], $query) ?></p>
+                            </div>
+                        <?php endif; ?>
                         <div class="card-footer">
                             <span><?= e($study['department']) ?> &middot; <?= (int) $study['view_count'] ?> views</span>
                             <a class="btn-primary" href="<?= e(url('study.php?id=' . (int) $study['id'])) ?>">

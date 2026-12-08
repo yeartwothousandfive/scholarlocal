@@ -7,13 +7,19 @@ CREATE DATABASE IF NOT EXISTS `scholarlocal_db`
 
 USE `scholarlocal_db`;
 
--- Users table (Students, Faculty, Content Admins, Super Admins)
+-- Users table (Students, Faculty, Librarians [admin], Super Admins)
 CREATE TABLE IF NOT EXISTS `users` (
   `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
-  `full_name` VARCHAR(120) NOT NULL,
+  `first_name` VARCHAR(60) NOT NULL DEFAULT '',
+  `middle_name` VARCHAR(60) NOT NULL DEFAULT '',
+  `last_name` VARCHAR(60) NOT NULL DEFAULT '',
+  `full_name` VARCHAR(160) NOT NULL,
   `student_id` VARCHAR(40) NOT NULL,
   `program` ENUM('DIT','DCvET','DCET','DEET','DECET','DMET','DOMT','DRET','STAFF') NOT NULL DEFAULT 'DIT',
   `email` VARCHAR(160) NOT NULL,
+  `secondary_email` VARCHAR(160) NULL DEFAULT NULL,
+  `secondary_email_verified` TINYINT(1) NOT NULL DEFAULT 0,
+  `pending_secondary_email` VARCHAR(160) NULL DEFAULT NULL,
   `password_hash` VARCHAR(255) NOT NULL,
   `role` ENUM('student','faculty','admin','super_admin') NOT NULL DEFAULT 'student',
   `account_status` ENUM('active','pending','suspended') NOT NULL DEFAULT 'active',
@@ -22,10 +28,12 @@ CREATE TABLE IF NOT EXISTS `users` (
   `verify_expires_at` BIGINT UNSIGNED NULL,
   `verify_sent_at` BIGINT UNSIGNED NULL,
   `verify_attempts` TINYINT UNSIGNED NOT NULL DEFAULT 0,
+  `otp_purpose` VARCHAR(40) NULL DEFAULT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
   UNIQUE KEY `uq_users_email` (`email`),
-  UNIQUE KEY `uq_users_student_id` (`student_id`)
+  UNIQUE KEY `uq_users_student_id` (`student_id`),
+  KEY `idx_users_secondary_email` (`secondary_email`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- Research studies table
@@ -76,19 +84,38 @@ CREATE TABLE IF NOT EXISTS `download_requests` (
   CONSTRAINT `fk_req_reviewer` FOREIGN KEY (`reviewed_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
--- Security & RBAC audit log table
+-- Security, RBAC & User Activity audit log table
 CREATE TABLE IF NOT EXISTS `audit_logs` (
   `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   `user_id` INT UNSIGNED NULL,
   `action` VARCHAR(80) NOT NULL,
   `target_type` VARCHAR(40) NOT NULL DEFAULT '',
   `target_id` INT UNSIGNED NULL,
-  `details` VARCHAR(255) NOT NULL DEFAULT '',
+  `details` VARCHAR(500) NOT NULL DEFAULT '',
   `ip_address` VARCHAR(45) NOT NULL DEFAULT '127.0.0.1',
+  `location` VARCHAR(120) NOT NULL DEFAULT 'Unknown',
+  `device_info` VARCHAR(180) NOT NULL DEFAULT 'Unknown Device',
+  `user_agent` VARCHAR(255) NOT NULL DEFAULT '',
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
   KEY `idx_audit_created` (`created_at`),
+  KEY `idx_audit_user_created` (`user_id`, `created_at`),
   CONSTRAINT `fk_audit_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Role change audit trail (stores mandatory reason when Super Admin changes roles)
+CREATE TABLE IF NOT EXISTS `role_change_logs` (
+  `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  `user_id` INT UNSIGNED NOT NULL,
+  `changed_by` INT UNSIGNED NULL,
+  `old_role` VARCHAR(32) NOT NULL,
+  `new_role` VARCHAR(32) NOT NULL,
+  `reason` VARCHAR(500) NOT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_role_change_user` (`user_id`, `created_at`),
+  CONSTRAINT `fk_role_log_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_role_log_actor` FOREIGN KEY (`changed_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- System settings table
@@ -128,12 +155,12 @@ CREATE TABLE IF NOT EXISTS `rate_limits` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- Seed accounts (SEED: prefix is automatically hashed with PHP PASSWORD_BCRYPT on first login)
-INSERT IGNORE INTO `users` (`full_name`, `student_id`, `program`, `email`, `password_hash`, `role`, `account_status`, `email_verified`) VALUES
-('Office of the Director', 'ADMIN-0001', 'STAFF', 'director@pup.edu.ph', 'SEED:Admin@2026!', 'super_admin', 'active', 1),
-('Repository Office', 'ADMIN-0002', 'STAFF', 'repo.admin@pup.edu.ph', 'SEED:Admin@2026!', 'admin', 'active', 1),
-('Instr. Marisol D. Payra', 'FAC-00105', 'DIT', 'prof.payra@pup.edu.ph', 'SEED:Faculty@2026!', 'faculty', 'active', 1),
-('Juan M. Dela Cruz', '2024-00128-MN-0', 'DIT', 'juan.delacruz@iskolarngbayan.pup.edu.ph', 'SEED:Student@2026!', 'student', 'active', 1),
-('Angela M. Reyes', '2024-00129-MN-0', 'DCET', 'angela.reyes@iskolarngbayan.pup.edu.ph', 'SEED:Student@2026!', 'student', 'active', 1);
+INSERT IGNORE INTO `users` (`first_name`, `middle_name`, `last_name`, `full_name`, `student_id`, `program`, `email`, `password_hash`, `role`, `account_status`, `email_verified`) VALUES
+('Office', 'of the', 'Director', 'Office of the Director', 'ADMIN-0001', 'STAFF', 'director@pup.edu.ph', 'SEED:Admin@2026!', 'super_admin', 'active', 1),
+('Repository', '', 'Librarian', 'Repository Librarian', 'ADMIN-0002', 'STAFF', 'repo.admin@pup.edu.ph', 'SEED:Admin@2026!', 'admin', 'active', 1),
+('Marisol', 'D.', 'Payra', 'Marisol D. Payra', 'FAC-00105', 'DIT', 'prof.payra@pup.edu.ph', 'SEED:Faculty@2026!', 'faculty', 'active', 1),
+('Juan', 'M.', 'Dela Cruz', 'Juan M. Dela Cruz', '2024-00128-MN-0', 'DIT', 'juan.delacruz@iskolarngbayan.pup.edu.ph', 'SEED:Student@2026!', 'student', 'active', 1),
+('Angela', 'M.', 'Reyes', 'Angela M. Reyes', '2024-00129-MN-0', 'DCET', 'angela.reyes@iskolarngbayan.pup.edu.ph', 'SEED:Student@2026!', 'student', 'active', 1);
 
 -- Seed approved PUP ITECH studies
 INSERT IGNORE INTO `studies` (`slug`, `title`, `authors`, `year`, `department`, `program`, `abstract`, `keywords`, `extracted_text`, `pdf_filename`, `file_status`, `review_status`, `view_count`) VALUES
@@ -151,5 +178,5 @@ INSERT IGNORE INTO `system_settings` (`setting_key`, `setting_value`, `descripti
 ('public_repository_access', 'enabled', 'Allow visitors to browse approved study metadata and abstracts'),
 ('student_self_registration', 'enabled', 'Accept verified PUP institutional email accounts'),
 ('email_verification_required', 'enabled', 'Require 6-digit PUP email OTP verification for new accounts'),
-('submission_review_required', 'enabled', 'Require administrator approval before publishing new studies'),
+('submission_review_required', 'enabled', 'Require Librarian or Super Admin approval before publishing new studies'),
 ('pdf_watermark_enabled', 'enabled', 'Apply dynamic user-watermarking in the protected PDF viewer');

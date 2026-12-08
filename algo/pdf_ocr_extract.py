@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-ScholarLocal - Automated PDF Text Extraction, Tesseract OCR, and Metadata Parser
+ScholarLocal - Automated Full-Document PDF Text Extraction, Tesseract OCR, and Metadata Parser
 Supports:
-  1. Digital PDFs (pypdf / pdfplumber / pdftotext)
+  1. Full-document digital PDFs (ALL pages via pypdf / pdfplumber / pdftotext)
   2. Scanned / image-based PDFs via automatic Tesseract OCR (pypdfium2/pdf2image + OpenCV preprocessing + pytesseract)
   3. Automatic academic metadata extraction (title, authors, year, program, keywords, abstract)
      with graceful fallback flags when manual entry is needed.
@@ -16,6 +16,9 @@ import subprocess
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
+
+MAX_TEXT_CHARS = max(100000, int(os.environ.get("SCHOLARLOCAL_MAX_TEXT_CHARS", "2000000") or "2000000"))
+OCR_MAX_PAGES = max(10, int(os.environ.get("SCHOLARLOCAL_OCR_MAX_PAGES", "60") or "60"))
 
 PROGRAM_KEYWORDS: List[Tuple[str, List[str]]] = [
     ("DCvET", ["civil engineering technology", "dcvet"]),
@@ -37,15 +40,16 @@ def _clean_whitespace(text: str) -> str:
     return text.strip()
 
 
-def extract_digital_text(pdf_path: str, max_pages: int = 25) -> Tuple[str, List[str]]:
-    """Extract embedded text per page from a digital PDF."""
+def extract_digital_text(pdf_path: str, max_pages: Optional[int] = None) -> Tuple[str, List[str]]:
+    """Extract embedded text across ALL pages (or up to max_pages) from a digital PDF."""
     pages: List[str] = []
 
     try:
         from pypdf import PdfReader  # type: ignore
 
         reader = PdfReader(pdf_path)
-        for page in reader.pages[:max_pages]:
+        selected_pages = reader.pages if max_pages is None else reader.pages[:max_pages]
+        for page in selected_pages:
             txt = page.extract_text() or ""
             pages.append(txt)
         joined = _clean_whitespace("\n\n".join(pages))
@@ -59,7 +63,8 @@ def extract_digital_text(pdf_path: str, max_pages: int = 25) -> Tuple[str, List[
 
         pages = []
         with pdfplumber.open(pdf_path) as pdf:
-            for page in pdf.pages[:max_pages]:
+            selected_pages = pdf.pages if max_pages is None else pdf.pages[:max_pages]
+            for page in selected_pages:
                 txt = page.extract_text() or ""
                 pages.append(txt)
         joined = _clean_whitespace("\n\n".join(pages))
@@ -71,11 +76,15 @@ def extract_digital_text(pdf_path: str, max_pages: int = 25) -> Tuple[str, List[
     pdftotext_bin = shutil.which("pdftotext")
     if pdftotext_bin:
         try:
+            cmd = [pdftotext_bin, "-enc", "UTF-8"]
+            if max_pages is not None:
+                cmd.extend(["-l", str(max_pages)])
+            cmd.extend([pdf_path, "-"])
             proc = subprocess.run(
-                [pdftotext_bin, "-enc", "UTF-8", "-l", str(max_pages), pdf_path, "-"],
+                cmd,
                 capture_output=True,
                 text=True,
-                timeout=30,
+                timeout=60,
             )
             if proc.returncode == 0 and proc.stdout:
                 joined = _clean_whitespace(proc.stdout)
@@ -102,7 +111,7 @@ def _preprocess_pil_for_ocr(pil_img: Any) -> Any:
         return pil_img.convert("L")
 
 
-def extract_ocr_text(pdf_path: str, max_pages: int = 12) -> Tuple[str, List[str]]:
+def extract_ocr_text(pdf_path: str, max_pages: int = OCR_MAX_PAGES) -> Tuple[str, List[str]]:
     """Render PDF pages to images and run Tesseract OCR."""
     pages_text: List[str] = []
 
@@ -227,7 +236,6 @@ def parse_academic_metadata(full_text: str, pages: Optional[List[str]] = None) -
     # 5. Publication Year detection
     if year is None:
         years_found = [int(y) for y in re.findall(r"\b(20[0-3]\d|199\d)\b", text[:6000])]
-        # Filter out PUP's founding year 1904 and pick most plausible recent year
         years_found = [y for y in years_found if 1995 <= y <= 2035]
         if years_found:
             year = max(years_found)
@@ -241,7 +249,6 @@ def parse_academic_metadata(full_text: str, pages: Optional[List[str]] = None) -
     if abs_match:
         abstract = re.sub(r"\s+", " ", abs_match.group(1)).strip()
     elif not abstract and len(text) > 120:
-        # Fallback: take first substantial paragraph if no explicit ABSTRACT heading
         paras = [re.sub(r"\s+", " ", p).strip() for p in text.split("\n\n") if len(p.strip()) >= 80]
         for p in paras:
             if not re.search(r"polytechnic university|partial fulfillment|table of contents", p, re.I):
@@ -284,7 +291,7 @@ def process_pdf(pdf_path: str) -> Dict[str, Any]:
     if not os.path.isfile(pdf_path):
         return {"ok": False, "error": "PDF file not found."}
 
-    digital_text, pages = extract_digital_text(pdf_path)
+    digital_text, pages = extract_digital_text(pdf_path, max_pages=None)
     alnum_count = len(re.sub(r"[^A-Za-z0-9]", "", digital_text))
 
     extraction_method = "digital"
@@ -292,7 +299,7 @@ def process_pdf(pdf_path: str) -> Dict[str, Any]:
     final_text = digital_text
 
     if alnum_count < 80:
-        ocr_text, ocr_pages = extract_ocr_text(pdf_path)
+        ocr_text, ocr_pages = extract_ocr_text(pdf_path, max_pages=OCR_MAX_PAGES)
         ocr_alnum = len(re.sub(r"[^A-Za-z0-9]", "", ocr_text))
         if ocr_alnum > alnum_count:
             final_text = ocr_text
@@ -316,10 +323,11 @@ def process_pdf(pdf_path: str) -> Dict[str, Any]:
         "ok": True,
         "extraction_method": extraction_method,
         "ocr_used": ocr_used,
+        "page_count": len(pages),
         "char_count": len(final_text),
         "needs_manual_fallback": len(metadata["missing_fields"]) > 0 or extraction_method == "none",
         "metadata": metadata,
-        "text": final_text[:50000],
+        "text": final_text[:MAX_TEXT_CHARS],
     }
 
 

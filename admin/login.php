@@ -14,7 +14,13 @@ if ($user && is_admin($user)) {
 
 $pdo = get_db();
 $message = '';
+$messageType = 'error';
 $submittedEmail = '';
+
+if (isset($_GET['notice']) && $_GET['notice'] === 'password_reset') {
+    $message = 'Your password has been reset. You can now sign in with your new password.';
+    $messageType = 'success';
+}
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     enforce_rate_limit('admin_login', 15, 300, null, false);
@@ -24,21 +30,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $submittedEmail = strtolower(trim((string) ($_POST['email'] ?? '')));
         $password = (string) ($_POST['password'] ?? '');
 
+        $secStmt = $pdo->prepare('SELECT id FROM users WHERE secondary_email = ? LIMIT 1');
+        $secStmt->execute([$submittedEmail]);
+        $isSecondary = (bool) $secStmt->fetch();
+
         $stmt = $pdo->prepare('SELECT * FROM users WHERE email = ? LIMIT 1');
         $stmt->execute([$submittedEmail]);
         $found = $stmt->fetch();
 
-        if (!$found || !verify_user_password($pdo, $found, $password)) {
-            $message = 'Invalid administrator credentials.';
+        if (!$found && $isSecondary) {
+            $message = 'Secondary emails are for OTP codes and recovery only. Please sign in with your institutional email.';
+        } elseif (!$found || !verify_user_password($pdo, $found, $password)) {
+            if ($found) {
+                log_audit((int) $found['id'], 'ADMIN_LOGIN_FAILED', 'user', (int) $found['id'], 'Incorrect password on Librarian/Admin portal');
+            }
+            $message = 'Invalid Librarian or Super Admin credentials.';
         } elseif (!in_array($found['role'], ['admin', 'super_admin'], true)) {
-            $message = 'This account does not have repository administrator privileges.';
+            log_audit((int) $found['id'], 'ADMIN_LOGIN_DENIED', 'user', (int) $found['id'], 'Non-admin role attempted Librarian/Admin portal login');
+            $message = 'This account does not have Librarian or Super Admin privileges.';
         } elseif ($found['account_status'] !== 'active') {
-            $message = 'This administrator account is ' . (string) $found['account_status'] . '.';
+            $message = 'This account is ' . (string) $found['account_status'] . '.';
         } else {
             session_regenerate_id(true);
             $_SESSION['user_id'] = (int) $found['id'];
             $_SESSION['user_role'] = $found['role'];
-            log_audit((int) $found['id'], 'ADMIN_LOGIN', 'user', (int) $found['id'], 'Signed in via staff portal');
+            log_audit((int) $found['id'], 'ADMIN_LOGIN', 'user', (int) $found['id'], 'Signed in via Librarian & Admin portal');
             header('Location: ' . url('admin/index.php'));
             exit;
         }
@@ -49,10 +65,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta name="description" content="Administrator sign-in portal for ScholarLocal PUP ITECH repository staff.">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="description" content="Librarian and Super Administrator sign-in portal for ScholarLocal PUP ITECH repository.">
     <meta name="theme-color" content="#800000">
-    <title>Staff Portal · <?= e(APP_NAME) ?></title>
+    <title>Librarian &amp; Admin Portal · <?= e(APP_NAME) ?></title>
     <link rel="icon" type="image/svg+xml" href="<?= e(url('assets/images/favicon.svg')) ?>">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -70,26 +86,29 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             <img class="seal" src="<?= e(url('assets/images/scholarlocal-logo.png')) ?>" alt="ScholarLocal logo" width="48" height="48">
             <span>
                 <strong>ScholarLocal</strong>
-                <small>Repository Staff Portal</small>
+                <small>Librarian &amp; Admin Portal</small>
             </span>
         </a>
 
         <div class="auth-heading">
             <p class="eyebrow maroon">ROLE-BASED ACCESS CONTROL</p>
-            <h1>Administrator sign in</h1>
-            <p>Authorized PUP ITECH repository staff and super administrators only.</p>
+            <h1>Librarian &amp; Admin sign in</h1>
+            <p>Authorized PUP ITECH Librarians and Super Administrators only.</p>
         </div>
 
         <form method="post" action="<?= e(url('admin/login.php')) ?>">
             <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
             <label>
-                <span>Staff email</span>
+                <span>Institutional email</span>
                 <div class="field">
                     <input name="email" type="email" autocomplete="email" value="<?= e($submittedEmail) ?>" placeholder="repo.admin@pup.edu.ph" required>
                 </div>
             </label>
             <label>
-                <span>Password</span>
+                <span class="label-row">
+                    <span>Password</span>
+                    <a class="inline-forgot-link" href="<?= e(url('forgot-password.php')) ?>">Forgot password?</a>
+                </span>
                 <div class="field">
                     <input name="password" type="password" autocomplete="current-password" placeholder="Enter password" required>
                     <button type="button" class="toggle-password" aria-label="Show password" aria-pressed="false">
@@ -107,7 +126,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             </label>
 
             <?php if ($message !== ''): ?>
-                <p class="form-message" role="alert" aria-live="polite"><?= e($message) ?></p>
+                <p class="form-message <?= e($messageType) ?>" role="alert" aria-live="polite"><?= e($message) ?></p>
             <?php endif; ?>
 
             <button class="auth-submit" type="submit">Sign in to Admin Dashboard</button>
@@ -120,18 +139,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         </div>
     </section>
 </main>
-<script>
-document.querySelectorAll('.toggle-password').forEach(function (btn) {
-    btn.addEventListener('click', function () {
-        var input = btn.parentElement.querySelector('input');
-        var show = input.type === 'password';
-        input.type = show ? 'text' : 'password';
-        btn.setAttribute('aria-pressed', show ? 'true' : 'false');
-        btn.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
-        btn.querySelector('.icon-eye').style.display = show ? 'none' : '';
-        btn.querySelector('.icon-eye-off').style.display = show ? '' : 'none';
-    });
-});
-</script>
+<script src="<?= e(url('assets/js/app.js?v=' . APP_VERSION)) ?>" defer></script>
 </body>
 </html>

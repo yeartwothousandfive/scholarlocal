@@ -200,7 +200,6 @@ function send_mail(
         if (send_via_gmail_webhook($toEmail, $subject, $htmlBody, $textBody)) {
             return true;
         }
-        // If webhook failed and SMTP is also configured, try SMTP fallback
         if (!is_smtp_configured()) {
             return false;
         }
@@ -244,13 +243,48 @@ function send_mail(
 }
 
 /**
- * Sends a branded 6-digit OTP verification email for ScholarLocal account activation.
+ * Sends a branded 6-digit OTP email tailored to the security action being performed.
  */
-function send_verification_email(string $toEmail, string $fullName, string $code): bool
+function send_otp_email(string $toEmail, string $fullName, string $code, string $purpose = 'verify_email'): bool
 {
+    $copy = match ($purpose) {
+        'password_reset' => [
+            'subject' => "{$code} is your ScholarLocal password reset code",
+            'heading' => 'Reset your ScholarLocal password',
+            'intro'   => 'Use the 6-digit security code below to reset your ScholarLocal account password:',
+            'footer'  => 'If you did not request a password reset, please ignore this email and secure your account.',
+        ],
+        'change_password' => [
+            'subject' => "{$code} is your ScholarLocal password change code",
+            'heading' => 'Confirm your password change',
+            'intro'   => 'Use the 6-digit security code below in Account Settings to authorize your password update:',
+            'footer'  => 'If you did not request this password change, do not share this code and contact the repository office.',
+        ],
+        'secondary_email' => [
+            'subject' => "{$code} is your ScholarLocal recovery email code",
+            'heading' => 'Verify your secondary recovery email',
+            'intro'   => 'Use the 6-digit verification code below to link this address as your ScholarLocal recovery email (for OTP codes and password recovery only):',
+            'footer'  => 'Note: Secondary emails cannot be used to sign in. Only your PUP institutional email is used for login.',
+        ],
+        'remove_secondary_email' => [
+            'subject' => "{$code} is your ScholarLocal security verification code",
+            'heading' => 'Confirm recovery email removal',
+            'intro'   => 'Use the 6-digit verification code below in Account Settings to confirm removing your secondary recovery email:',
+            'footer'  => 'If you did not request this change, please secure your account immediately.',
+        ],
+        default => [
+            'subject' => "{$code} is your ScholarLocal verification code",
+            'heading' => 'Verify your ScholarLocal email',
+            'intro'   => 'Use the 6-digit verification code below to activate your ScholarLocal research repository account:',
+            'footer'  => 'If you did not create a ScholarLocal account, you may safely ignore this email.',
+        ],
+    };
+
     $safeName = htmlspecialchars($fullName !== '' ? $fullName : 'Iskolar', ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
     $safeCode = htmlspecialchars($code, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-    $subject  = "{$code} is your ScholarLocal verification code";
+    $safeHeading = htmlspecialchars($copy['heading'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    $safeIntro = htmlspecialchars($copy['intro'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    $safeFooter = htmlspecialchars($copy['footer'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 
     $htmlBody = <<<HTML
 <!DOCTYPE html>
@@ -261,16 +295,16 @@ function send_verification_email(string $toEmail, string $fullName, string $code
     <tr>
       <td style="padding:28px 28px 20px;">
         <p style="margin:0 0 6px;font-size:12px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;color:#800000;">PUP Institute of Technology</p>
-        <h1 style="margin:0 0 14px;font-size:22px;color:#1d1d20;">Verify your ScholarLocal email</h1>
+        <h1 style="margin:0 0 14px;font-size:22px;color:#1d1d20;">{$safeHeading}</h1>
         <p style="margin:0 0 18px;font-size:15px;line-height:1.55;color:#4a4a52;">
           Hello {$safeName},<br><br>
-          Use the 6-digit verification code below to activate your ScholarLocal research repository account:
+          {$safeIntro}
         </p>
         <div style="margin:20px 0;padding:18px 20px;background:#fdf6e9;border:1px solid #ecd08a;border-radius:8px;text-align:center;">
           <span style="font-size:32px;font-weight:700;letter-spacing:8px;color:#800000;font-family:'Courier New',monospace;">{$safeCode}</span>
         </div>
         <p style="margin:0 0 10px;font-size:13px;line-height:1.5;color:#5d5d66;">
-          This code expires in <strong>10 minutes</strong>. If you did not create a ScholarLocal account, you may safely ignore this email.
+          This code expires in <strong>10 minutes</strong>. {$safeFooter}
         </p>
       </td>
     </tr>
@@ -285,12 +319,21 @@ function send_verification_email(string $toEmail, string $fullName, string $code
 HTML;
 
     $textBody = "Hello {$fullName},\n\n"
-        . "Your ScholarLocal verification code is: {$code}\n\n"
+        . "{$copy['intro']}\n\n"
+        . "Code: {$code}\n\n"
         . "This code expires in 10 minutes.\n"
-        . "If you did not request this, you may safely ignore this email.\n\n"
+        . "{$copy['footer']}\n\n"
         . "ScholarLocal - PUP Institute of Technology Research Repository";
 
-    return send_mail($toEmail, $subject, $htmlBody, $textBody, $fullName);
+    return send_mail($toEmail, $copy['subject'], $htmlBody, $textBody, $fullName);
+}
+
+/**
+ * Sends a branded 6-digit OTP verification email for ScholarLocal account activation.
+ */
+function send_verification_email(string $toEmail, string $fullName, string $code): bool
+{
+    return send_otp_email($toEmail, $fullName, $code, 'verify_email');
 }
 
 /**

@@ -4,6 +4,46 @@ declare(strict_types=1);
 require_once dirname(__DIR__) . '/config/config.php';
 
 /**
+ * Backfills first_name, middle_name, and last_name from full_name for legacy rows.
+ */
+function backfill_split_names(PDO $pdo): void
+{
+    try {
+        $rows = $pdo->query("SELECT id, full_name FROM users WHERE (first_name IS NULL OR first_name = '') AND full_name != ''")->fetchAll();
+        if (empty($rows)) {
+            return;
+        }
+        $upd = $pdo->prepare('UPDATE users SET first_name = ?, middle_name = ?, last_name = ? WHERE id = ?');
+        foreach ($rows as $row) {
+            $parts = preg_split('/\s+/', trim((string) $row['full_name'])) ?: [];
+            $count = count($parts);
+            if ($count === 1) {
+                $first = $parts[0];
+                $middle = '';
+                $last = '';
+            } elseif ($count === 2) {
+                $first = $parts[0];
+                $middle = '';
+                $last = $parts[1];
+            } else {
+                $first = $parts[0];
+                $last = array_pop($parts);
+                array_shift($parts);
+                $middle = implode(' ', $parts);
+            }
+            $upd->execute([
+                mb_substr($first, 0, 60),
+                mb_substr($middle, 0, 60),
+                mb_substr($last, 0, 60),
+                (int) $row['id'],
+            ]);
+        }
+    } catch (Throwable $ex) {
+        error_log('[ScholarLocal Name Backfill] ' . $ex->getMessage());
+    }
+}
+
+/**
  * Ensures incremental schema additions exist on existing SQLite databases.
  */
 function ensure_sqlite_migrations(PDO $pdo): void
@@ -22,10 +62,31 @@ function ensure_sqlite_migrations(PDO $pdo): void
             $pdo->exec("ALTER TABLE studies ADD COLUMN extraction_method TEXT NOT NULL DEFAULT 'manual'");
         }
 
-        // 2. Users table email verification columns
+        // 2. Users table incremental columns
         $userCols = $pdo->query("PRAGMA table_info('users')")->fetchAll();
         $userColNames = array_column($userCols, 'name');
         $addedEmailVerified = false;
+        $addedSplitNames = false;
+
+        if (!in_array('first_name', $userColNames, true)) {
+            $pdo->exec("ALTER TABLE users ADD COLUMN first_name TEXT NOT NULL DEFAULT ''");
+            $addedSplitNames = true;
+        }
+        if (!in_array('middle_name', $userColNames, true)) {
+            $pdo->exec("ALTER TABLE users ADD COLUMN middle_name TEXT NOT NULL DEFAULT ''");
+        }
+        if (!in_array('last_name', $userColNames, true)) {
+            $pdo->exec("ALTER TABLE users ADD COLUMN last_name TEXT NOT NULL DEFAULT ''");
+        }
+        if (!in_array('secondary_email', $userColNames, true)) {
+            $pdo->exec('ALTER TABLE users ADD COLUMN secondary_email TEXT DEFAULT NULL');
+        }
+        if (!in_array('secondary_email_verified', $userColNames, true)) {
+            $pdo->exec('ALTER TABLE users ADD COLUMN secondary_email_verified INTEGER NOT NULL DEFAULT 0');
+        }
+        if (!in_array('pending_secondary_email', $userColNames, true)) {
+            $pdo->exec('ALTER TABLE users ADD COLUMN pending_secondary_email TEXT DEFAULT NULL');
+        }
         if (!in_array('email_verified', $userColNames, true)) {
             $pdo->exec('ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0');
             $addedEmailVerified = true;
@@ -42,12 +103,41 @@ function ensure_sqlite_migrations(PDO $pdo): void
         if (!in_array('verify_attempts', $userColNames, true)) {
             $pdo->exec('ALTER TABLE users ADD COLUMN verify_attempts INTEGER NOT NULL DEFAULT 0');
         }
+        if (!in_array('otp_purpose', $userColNames, true)) {
+            $pdo->exec('ALTER TABLE users ADD COLUMN otp_purpose TEXT DEFAULT NULL');
+        }
         if ($addedEmailVerified) {
-            // Preserve access for pre-existing active users when migrating
             $pdo->exec("UPDATE users SET email_verified = 1 WHERE account_status = 'active'");
         }
+        if ($addedSplitNames) {
+            backfill_split_names($pdo);
+        }
 
-        // 3. Auxiliary tables
+        // 3. Audit logs telemetry columns (location, device_info, user_agent)
+        $auditCols = $pdo->query("PRAGMA table_info('audit_logs')")->fetchAll();
+        $auditColNames = array_column($auditCols, 'name');
+        if (!in_array('location', $auditColNames, true)) {
+            $pdo->exec("ALTER TABLE audit_logs ADD COLUMN location TEXT NOT NULL DEFAULT 'Unknown'");
+        }
+        if (!in_array('device_info', $auditColNames, true)) {
+            $pdo->exec("ALTER TABLE audit_logs ADD COLUMN device_info TEXT NOT NULL DEFAULT 'Unknown Device'");
+        }
+        if (!in_array('user_agent', $auditColNames, true)) {
+            $pdo->exec("ALTER TABLE audit_logs ADD COLUMN user_agent TEXT NOT NULL DEFAULT ''");
+        }
+
+        // 4. Auxiliary tables
+        $pdo->exec(
+            'CREATE TABLE IF NOT EXISTS role_change_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                changed_by INTEGER DEFAULT NULL REFERENCES users(id) ON DELETE SET NULL,
+                old_role TEXT NOT NULL,
+                new_role TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )'
+        );
         $pdo->exec(
             'CREATE TABLE IF NOT EXISTS study_vectors (
                 study_id INTEGER PRIMARY KEY REFERENCES studies(id) ON DELETE CASCADE,
@@ -72,7 +162,11 @@ function ensure_sqlite_migrations(PDO $pdo): void
             )'
         );
 
-        // 4. Ensure email_verification_required setting exists
+        $pdo->exec('CREATE INDEX IF NOT EXISTS idx_users_secondary_email ON users (secondary_email)');
+        $pdo->exec('CREATE INDEX IF NOT EXISTS idx_audit_user_created ON audit_logs (user_id, created_at)');
+        $pdo->exec('CREATE INDEX IF NOT EXISTS idx_role_change_user ON role_change_logs (user_id, created_at)');
+
+        // 5. Ensure email_verification_required setting exists
         $pdo->exec(
             "INSERT OR IGNORE INTO system_settings (setting_key, setting_value, description)
              VALUES ('email_verification_required', 'enabled', 'Require 6-digit PUP email OTP verification for new accounts')"
@@ -83,8 +177,7 @@ function ensure_sqlite_migrations(PDO $pdo): void
 }
 
 /**
- * Ensures incremental schema additions (including email verification columns
- * and auxiliary search/rate-limit tables) exist on live MySQL / TiDB Cloud databases
+ * Ensures incremental schema additions exist on live MySQL / TiDB Cloud databases
  * without requiring manual SQL execution.
  */
 function ensure_mysql_migrations(PDO $pdo): void
@@ -105,6 +198,27 @@ function ensure_mysql_migrations(PDO $pdo): void
 
         if (!empty($userColNames)) {
             $addedEmailVerified = false;
+            $addedSplitNames = false;
+
+            if (!in_array('first_name', $userColNames, true)) {
+                $pdo->exec("ALTER TABLE `users` ADD COLUMN `first_name` VARCHAR(60) NOT NULL DEFAULT '' AFTER `id`");
+                $addedSplitNames = true;
+            }
+            if (!in_array('middle_name', $userColNames, true)) {
+                $pdo->exec("ALTER TABLE `users` ADD COLUMN `middle_name` VARCHAR(60) NOT NULL DEFAULT '' AFTER `first_name`");
+            }
+            if (!in_array('last_name', $userColNames, true)) {
+                $pdo->exec("ALTER TABLE `users` ADD COLUMN `last_name` VARCHAR(60) NOT NULL DEFAULT '' AFTER `middle_name`");
+            }
+            if (!in_array('secondary_email', $userColNames, true)) {
+                $pdo->exec('ALTER TABLE `users` ADD COLUMN `secondary_email` VARCHAR(160) NULL DEFAULT NULL AFTER `email`');
+            }
+            if (!in_array('secondary_email_verified', $userColNames, true)) {
+                $pdo->exec('ALTER TABLE `users` ADD COLUMN `secondary_email_verified` TINYINT(1) NOT NULL DEFAULT 0 AFTER `secondary_email`');
+            }
+            if (!in_array('pending_secondary_email', $userColNames, true)) {
+                $pdo->exec('ALTER TABLE `users` ADD COLUMN `pending_secondary_email` VARCHAR(160) NULL DEFAULT NULL AFTER `secondary_email_verified`');
+            }
             if (!in_array('email_verified', $userColNames, true)) {
                 $pdo->exec('ALTER TABLE `users` ADD COLUMN `email_verified` TINYINT(1) NOT NULL DEFAULT 0 AFTER `account_status`');
                 $addedEmailVerified = true;
@@ -121,9 +235,14 @@ function ensure_mysql_migrations(PDO $pdo): void
             if (!in_array('verify_attempts', $userColNames, true)) {
                 $pdo->exec('ALTER TABLE `users` ADD COLUMN `verify_attempts` TINYINT UNSIGNED NOT NULL DEFAULT 0 AFTER `verify_sent_at`');
             }
+            if (!in_array('otp_purpose', $userColNames, true)) {
+                $pdo->exec('ALTER TABLE `users` ADD COLUMN `otp_purpose` VARCHAR(40) NULL DEFAULT NULL AFTER `verify_attempts`');
+            }
             if ($addedEmailVerified) {
-                // Mark existing active accounts as verified so live users are never locked out
                 $pdo->exec("UPDATE `users` SET `email_verified` = 1 WHERE `account_status` = 'active'");
+            }
+            if ($addedSplitNames) {
+                backfill_split_names($pdo);
             }
         }
 
@@ -138,7 +257,41 @@ function ensure_mysql_migrations(PDO $pdo): void
             $pdo->exec("ALTER TABLE `studies` ADD COLUMN `extraction_method` ENUM('digital','ocr','manual','none') NOT NULL DEFAULT 'manual' AFTER `extracted_text`");
         }
 
-        // Ensure auxiliary TF-IDF & rate-limit tables exist on older MySQL/TiDB deployments
+        // Ensure audit_logs telemetry columns exist
+        $auditStmt = $pdo->prepare(
+            "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'audit_logs'"
+        );
+        $auditStmt->execute();
+        $auditColNames = $auditStmt->fetchAll(PDO::FETCH_COLUMN);
+        if (!empty($auditColNames)) {
+            if (!in_array('location', $auditColNames, true)) {
+                $pdo->exec("ALTER TABLE `audit_logs` ADD COLUMN `location` VARCHAR(120) NOT NULL DEFAULT 'Unknown' AFTER `ip_address`");
+            }
+            if (!in_array('device_info', $auditColNames, true)) {
+                $pdo->exec("ALTER TABLE `audit_logs` ADD COLUMN `device_info` VARCHAR(180) NOT NULL DEFAULT 'Unknown Device' AFTER `location`");
+            }
+            if (!in_array('user_agent', $auditColNames, true)) {
+                $pdo->exec("ALTER TABLE `audit_logs` ADD COLUMN `user_agent` VARCHAR(255) NOT NULL DEFAULT '' AFTER `device_info`");
+            }
+        }
+
+        // Ensure auxiliary tables exist
+        $pdo->exec(
+            'CREATE TABLE IF NOT EXISTS `role_change_logs` (
+                `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+                `user_id` INT UNSIGNED NOT NULL,
+                `changed_by` INT UNSIGNED NULL,
+                `old_role` VARCHAR(32) NOT NULL,
+                `new_role` VARCHAR(32) NOT NULL,
+                `reason` VARCHAR(500) NOT NULL,
+                `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (`id`),
+                KEY `idx_role_change_user` (`user_id`, `created_at`),
+                CONSTRAINT `fk_role_log_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE,
+                CONSTRAINT `fk_role_log_actor` FOREIGN KEY (`changed_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
+        );
         $pdo->exec(
             'CREATE TABLE IF NOT EXISTS `study_vectors` (
                 `study_id` INT UNSIGNED NOT NULL,

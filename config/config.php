@@ -8,7 +8,7 @@ declare(strict_types=1);
 
 define('APP_NAME', 'ScholarLocal');
 define('APP_SUBTITLE', 'PUP Institute of Technology');
-define('APP_VERSION', '1.1.1');
+define('APP_VERSION', '1.2.0');
 
 // Dynamically detect base URL path so the app works at domain root OR any subfolder
 $envBase = getenv('SCHOLARLOCAL_BASE_URL');
@@ -41,10 +41,10 @@ if ($envBase !== false) {
 }
 define('BASE_URL', $basePath);
 
-// Database configuration: 'sqlite' (zero-config default) or 'mysql' (recommended for cPanel/Hostinger/XAMPP)
+// Database configuration: 'sqlite' (zero-config default) or 'mysql' (recommended for cPanel/Hostinger/XAMPP/TiDB)
 define('DB_DRIVER', getenv('SCHOLARLOCAL_DB_DRIVER') ?: 'sqlite');
 
-// MySQL / MariaDB credentials
+// MySQL / MariaDB / TiDB credentials
 define('DB_HOST', getenv('SCHOLARLOCAL_DB_HOST') ?: '127.0.0.1');
 define('DB_PORT', getenv('SCHOLARLOCAL_DB_PORT') ?: '3306');
 define('DB_NAME', getenv('SCHOLARLOCAL_DB_NAME') ?: 'scholarlocal_db');
@@ -55,11 +55,13 @@ define('DB_CHARSET', 'utf8mb4');
 // SQLite path (used when DB_DRIVER === 'sqlite')
 define('SQLITE_PATH', dirname(__DIR__) . '/database/scholarlocal.sqlite');
 
-// Storage paths
+// Storage & full-document PDF extraction limits
 define('UPLOAD_DIR', dirname(__DIR__) . '/uploads/studies');
 define('MAX_PDF_SIZE_BYTES', 20 * 1024 * 1024); // 20 MB per proposal spec
+define('MAX_EXTRACTED_TEXT_CHARS', max(100000, (int) (getenv('SCHOLARLOCAL_MAX_TEXT_CHARS') ?: 2000000)));
+define('OCR_MAX_PAGES', max(10, (int) (getenv('SCHOLARLOCAL_OCR_MAX_PAGES') ?: 60)));
 
-// Allowed institutional email domains for student/faculty registration
+// Allowed institutional email domains for student/faculty/librarian sign-in
 define('ALLOWED_EMAIL_DOMAINS', ['@iskolarngbayan.pup.edu.ph', '@pup.edu.ph']);
 
 // PUP ITECH Diploma Programs

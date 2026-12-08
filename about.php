@@ -24,14 +24,15 @@ require __DIR__ . '/includes/header.php';
                 more visible, discoverable, and useful to students, faculty, and communities.
             </p>
             <p>
-                Powered by TF-IDF vectorization, Cosine Similarity ranking, and Role-Based Access
-                Control (RBAC), the platform supports responsible digital preservation and strengthens
-                the Institute's commitment to accessible, industry-relevant technical education.
+                Powered by full-document TF-IDF vectorization, Cosine Similarity ranking, and Role-Based Access
+                Control (RBAC) managed by PUP ITECH Librarians and Super Administrators, the platform supports
+                responsible digital preservation and strengthens accessible technical education.
             </p>
             <p>
                 Engineered in alignment with <strong>ISO/IEC 25010:2023</strong> software product quality
-                standards (including Security, Safety, Reliability, Performance Efficiency, and
-                Interaction Capability) and the Philippine Data Privacy Act of 2012 (Republic Act No. 10173).
+                standards (Functional Suitability, Performance Efficiency, Compatibility, Interaction Capability,
+                Reliability, Security, Maintainability, Flexibility, and Safety) and the Philippine Data Privacy
+                Act of 2012 (Republic Act No. 10173).
             </p>
         </div>
     </div>

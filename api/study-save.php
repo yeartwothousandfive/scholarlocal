@@ -92,14 +92,14 @@ if (isset($_FILES['pdf_file']) && (int) ($_FILES['pdf_file']['error'] ?? UPLOAD_
         exit;
     }
 
-    // Run automated digital + Tesseract OCR extraction & metadata parsing
+    // Run automated full-document digital + Tesseract OCR extraction & metadata parsing
     $parsed = extract_pdf_with_metadata($_FILES['pdf_file']['tmp_name']);
     $extractedText = trim(preg_replace('/\s+/', ' ', (string) ($parsed['text'] ?? '')) ?? '');
-    $extractedText = mb_substr($extractedText, 0, 50000);
+    $maxChars = defined('MAX_EXTRACTED_TEXT_CHARS') ? (int) MAX_EXTRACTED_TEXT_CHARS : 2000000;
+    $extractedText = mb_substr($extractedText, 0, $maxChars, 'UTF-8');
     $extractionMethod = (string) ($parsed['extraction_method'] ?? 'manual');
     $meta = $parsed['metadata'] ?? [];
 
-    // Auto-fill any metadata fields left blank without requiring manual typing
     if ($title === '' && !empty($meta['title'])) {
         $title = (string) $meta['title'];
     }
@@ -126,7 +126,6 @@ if (!in_array($extractionMethod, ['digital', 'ocr', 'manual', 'none'], true)) {
     $extractionMethod = 'manual';
 }
 
-// Enforce DB schema column length limits (MySQL strict mode safe)
 $title = mb_substr($title, 0, 255);
 $authors = mb_substr($authors, 0, 255);
 $keywords = mb_substr($keywords, 0, 500);
@@ -160,14 +159,12 @@ if ($uploadedTmpDest !== null) {
         header('Location: ' . url('admin/index.php?section=repository' . $editSuffix . '&notice=pdf_invalid'));
         exit;
     }
-    // Remove previous file only after the new upload succeeds and only if filename changed
     if ($oldPath !== null && $oldPath !== $dest && is_file($oldPath) && is_writable($oldPath)) {
         @unlink($oldPath);
     }
     $fileStatus = 'available';
 }
 
-// Enforce submission_review_required setting for non-super-admins on new submissions
 $reviewRequired = is_setting_enabled('submission_review_required', true);
 if (in_array($requestedStatus, ['approved', 'pending', 'revision'], true)) {
     $reviewStatus = (!is_super_admin($admin) && $reviewRequired && $studyId === 0) ? 'pending' : $requestedStatus;

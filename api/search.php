@@ -62,16 +62,18 @@ foreach ($ranked as $match) {
     }
     $s = $byId[$key];
     $enriched[] = [
-        'id'          => (int) $s['id'],
-        'slug'        => (string) $s['slug'],
-        'title'       => (string) $s['title'],
-        'authors'     => (string) $s['authors'],
-        'year'        => (int) $s['year'],
-        'program'     => (string) $s['program'],
-        'file_status' => (string) $s['file_status'],
-        'view_count'  => (int) $s['view_count'],
-        'url'         => url('study.php?id=' . (int) $s['id']),
-        'score'       => $match['score'],
+        'id'            => (int) $s['id'],
+        'slug'          => (string) $s['slug'],
+        'title'         => (string) $s['title'],
+        'authors'       => (string) $s['authors'],
+        'year'          => (int) $s['year'],
+        'program'       => (string) $s['program'],
+        'file_status'   => (string) $s['file_status'],
+        'view_count'    => (int) $s['view_count'],
+        'url'           => url('study.php?id=' . (int) $s['id']),
+        'score'         => $match['score'],
+        'match_source'  => $match['match_source'] ?? 'metadata',
+        'match_snippet' => $match['match_snippet'] ?? '',
     ];
 }
 

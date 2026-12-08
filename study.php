@@ -16,7 +16,6 @@ if (!$user && !is_setting_enabled('public_repository_access', true)) {
 $study = null;
 if ($studyId > 0) {
     if ($user && is_admin($user)) {
-        // Admins may preview pending/revision studies directly from the dashboard
         $stmt = $pdo->prepare('SELECT * FROM studies WHERE id = ? LIMIT 1');
     } else {
         $stmt = $pdo->prepare("SELECT * FROM studies WHERE id = ? AND review_status = 'approved' LIMIT 1");
@@ -43,7 +42,6 @@ if ($study['review_status'] === 'approved') {
     }
 }
 
-// Check current user's latest download request for this study
 $downloadRequest = null;
 if ($user) {
     $reqStmt = $pdo->prepare('SELECT * FROM download_requests WHERE user_id = ? AND study_id = ? ORDER BY id DESC LIMIT 1');
@@ -51,12 +49,11 @@ if ($user) {
     $downloadRequest = $reqStmt->fetch() ?: null;
 }
 
-// Related studies via TF-IDF Cosine Similarity
 $allStudies = $pdo->query("SELECT * FROM studies WHERE review_status = 'approved'")->fetchAll();
 $relatedMatches = tfidf_related_studies($allStudies, (int) $study['id'], 3);
 
 $keywords = array_values(array_filter(array_map('trim', explode(',', (string) $study['keywords']))));
-$reqStatus = $downloadRequest['status'] ?? null; // pending | approved | denied
+$reqStatus = $downloadRequest['status'] ?? null;
 $hasFile = ($study['file_status'] === 'available' && !empty($study['pdf_filename']));
 $watermarkEnabled = is_setting_enabled('pdf_watermark_enabled', true);
 $canViewRealPdf = ($hasFile && $user !== null);
@@ -64,7 +61,7 @@ $canViewRealPdf = ($hasFile && $user !== null);
 $flash = '';
 if (isset($_GET['req'])) {
     if ($_GET['req'] === 'submitted') {
-        $flash = 'Your PDF download request has been submitted for administrator review.';
+        $flash = 'Your PDF download request has been submitted for Librarian review.';
     } elseif ($_GET['req'] === 'exists') {
         $flash = 'You already have a pending download request for this study.';
     } elseif ($_GET['req'] === 'error') {
@@ -93,7 +90,7 @@ require __DIR__ . '/includes/header.php';
         <?php if ($study['review_status'] !== 'approved'): ?>
             <div class="download-request-message denied" style="margin-top:16px;">
                 <div>
-                    <strong>Administrator Preview &middot; Status: <?= e(ucfirst((string) $study['review_status'])) ?></strong>
+                    <strong>Librarian Preview &middot; Status: <?= e(ucfirst((string) $study['review_status'])) ?></strong>
                     <span>This study is not visible to public visitors until its review status is set to Approved.</span>
                 </div>
             </div>
@@ -150,7 +147,7 @@ require __DIR__ . '/includes/header.php';
                         <div>
                             <strong>
                                 <?php if ($reqStatus === 'pending'): ?>
-                                    Your download request is awaiting admin review.
+                                    Your download request is awaiting Librarian review.
                                 <?php elseif ($reqStatus === 'approved'): ?>
                                     Your request was approved. The PDF is ready to download.
                                 <?php else: ?>
@@ -159,11 +156,11 @@ require __DIR__ . '/includes/header.php';
                             </strong>
                             <span>
                                 <?php if ($reqStatus === 'pending'): ?>
-                                    You can continue reading the study preview while the repository office reviews it.
+                                    You can continue reading the study preview while the Librarian reviews it.
                                 <?php elseif ($reqStatus === 'approved'): ?>
                                     Select “Download approved PDF” above to download the protected file.
                                 <?php else: ?>
-                                    <?= !empty($downloadRequest['review_note']) ? 'Note: ' . e($downloadRequest['review_note']) : 'You may submit a new request below for administrator review.' ?>
+                                    <?= !empty($downloadRequest['review_note']) ? 'Note: ' . e($downloadRequest['review_note']) : 'You may submit a new request below for Librarian review.' ?>
                                 <?php endif; ?>
                             </span>
                         </div>
@@ -194,7 +191,7 @@ require __DIR__ . '/includes/header.php';
                     data-watermark="<?= ($user && $watermarkEnabled) ? e($watermarkText) : '' ?>"
                 >
                     <div class="viewer-toolbar">
-                        <span><?= e($study['pdf_filename'] ?: ($study['slug'] . ' (metadata only)')) ?></span>
+                        <span class="viewer-filename"><?= e($study['pdf_filename'] ?: ($study['slug'] . ' (metadata only)')) ?></span>
                         <div class="viewer-controls">
                             <button type="button" id="btnPrevPage" aria-label="Previous page" <?= !$canViewRealPdf ? 'disabled' : '' ?>>&lsaquo;</button>
                             <span id="pdfPageLabel">1 / 1</span>

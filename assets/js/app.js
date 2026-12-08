@@ -1,11 +1,17 @@
 /**
- * ScholarLocal Frontend Interactions
- * Handles automatic PDF/OCR metadata extraction in Admin, real PDF.js rendering
- * with canvas-baked dynamic watermarking, filter auto-submit, accessible admin
- * confirmation modals, and anti-scraping / anti-screenshotting deterrents.
+ * ScholarLocal Frontend Interactions (v1.2.0)
+ * Handles:
+ *  1. Browse filter auto-submit & mobile collapsible filter drawer
+ *  2. Password visibility toggles
+ *  3. Student / Faculty signup role toggle
+ *  4. 6-digit OTP input boxes & expiry/resend timers
+ *  5. Native-app Admin mobile navigation drawer
+ *  6. Accessible in-page confirmation modal for destructive forms
+ *  7. Admin automatic PDF/OCR metadata extraction
+ *  8. Real PDF.js rendering with canvas-baked dynamic watermarking & anti-scraping
  */
 document.addEventListener('DOMContentLoaded', () => {
-  // 1. Auto-submit filter checkboxes and sort dropdown on browse.php
+  // 1. Auto-submit filter checkboxes on browse.php + mobile filter toggle
   const filterForm = document.getElementById('browseFilterForm');
   if (filterForm) {
     filterForm.querySelectorAll('input[type="checkbox"], select').forEach((el) => {
@@ -13,7 +19,154 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  // 2. Accessible in-page confirmation modal for destructive forms (works in browsers & WebViews)
+  const filterToggleBtn = document.getElementById('mobileFilterToggle');
+  const filterSidebar = document.getElementById('filterSidebar');
+  if (filterToggleBtn && filterSidebar) {
+    filterToggleBtn.addEventListener('click', () => {
+      const open = filterSidebar.classList.toggle('is-open');
+      filterToggleBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    });
+  }
+
+  // 2. Password visibility toggles across all auth & account forms
+  document.querySelectorAll('.toggle-password').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const input = btn.parentElement?.querySelector('input');
+      if (!input) return;
+      const show = input.type === 'password';
+      input.type = show ? 'text' : 'password';
+      btn.setAttribute('aria-pressed', show ? 'true' : 'false');
+      btn.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
+      const eye = btn.querySelector('.icon-eye');
+      const eyeOff = btn.querySelector('.icon-eye-off');
+      if (eye) eye.style.display = show ? 'none' : '';
+      if (eyeOff) eyeOff.style.display = show ? '' : 'none';
+    });
+  });
+
+  // 3. Student / Faculty segmented toggle on login.php signup form
+  const roleToggle = document.getElementById('signupRoleToggle');
+  if (roleToggle) {
+    const idLabel = document.getElementById('signupIdLabel');
+    const idInput = document.getElementById('signupIdInput');
+    const emailInput = document.getElementById('signupEmailInput');
+    const updateSignupHints = (val) => {
+      const isFaculty = val === 'faculty';
+      if (idLabel) idLabel.textContent = isFaculty ? 'Faculty ID' : 'Student Number';
+      if (idInput) idInput.placeholder = isFaculty ? 'FAC-00105' : '2024-00000-MN-0';
+      if (emailInput) emailInput.placeholder = isFaculty ? 'name@pup.edu.ph' : 'name@iskolarngbayan.pup.edu.ph';
+    };
+    roleToggle.querySelectorAll('input[name="account_type"]').forEach((radio) => {
+      radio.addEventListener('change', () => {
+        if (radio.checked) updateSignupHints(radio.value);
+      });
+    });
+  }
+
+  // 4. Unified 6-digit OTP input & countdown handler (verify.php & forgot-password.php)
+  const otpForm = document.querySelector('form[data-otp-form="1"]');
+  if (otpForm) {
+    const boxes = Array.prototype.slice.call(otpForm.querySelectorAll('#otp input'));
+    const otpContainer = document.getElementById('otp');
+    const hidden = document.getElementById('code');
+    const submitBtn = document.getElementById('verify-btn');
+
+    if (boxes.length === 6 && hidden) {
+      const value = () => boxes.map((b) => b.value).join('');
+      const sync = () => {
+        boxes.forEach((b) => b.classList.toggle('filled', !!b.value));
+        hidden.value = value();
+        if (submitBtn) submitBtn.disabled = value().length !== 6;
+      };
+
+      boxes.forEach((b, i) => {
+        b.addEventListener('input', () => {
+          b.value = b.value.replace(/\D/g, '').slice(-1);
+          otpContainer?.classList.remove('error');
+          if (b.value && i < 5) boxes[i + 1].focus();
+          sync();
+        });
+        b.addEventListener('keydown', (e) => {
+          if (e.key === 'Backspace' && !b.value && i > 0) {
+            boxes[i - 1].value = '';
+            boxes[i - 1].focus();
+            sync();
+          }
+          if (e.key === 'ArrowLeft' && i > 0) boxes[i - 1].focus();
+          if (e.key === 'ArrowRight' && i < 5) boxes[i + 1].focus();
+        });
+        b.addEventListener('focus', () => b.select());
+        b.addEventListener('paste', (e) => {
+          e.preventDefault();
+          const d = ((e.clipboardData || window.clipboardData).getData('text') || '')
+            .replace(/\D/g, '')
+            .slice(0, 6);
+          d.split('').forEach((c, k) => {
+            if (boxes[k]) boxes[k].value = c;
+          });
+          if (d.length) boxes[Math.min(d.length, 5)].focus();
+          sync();
+        });
+      });
+
+      otpForm.addEventListener('submit', sync);
+      sync();
+    }
+
+    const expiryEl = document.getElementById('expiry');
+    const resendEl = document.getElementById('resend');
+    if (expiryEl || resendEl) {
+      let expiresIn = expiryEl ? (parseInt(expiryEl.dataset.seconds || '0', 10) || 0) : 0;
+      let resendIn = resendEl ? (parseInt(resendEl.dataset.seconds || '0', 10) || 0) : 0;
+      const fmt = (s) => `${Math.floor(s / 60)}:${`0${s % 60}`.slice(-2)}`;
+      const paint = () => {
+        if (expiryEl) {
+          expiryEl.textContent = expiresIn > 0 ? `Code expires in ${fmt(expiresIn)}` : 'Code expired';
+        }
+        if (resendEl) {
+          resendEl.disabled = resendIn > 0;
+          resendEl.textContent = resendIn > 0 ? `Resend code in ${resendIn}s` : 'Resend code';
+        }
+      };
+      paint();
+      setInterval(() => {
+        if (expiresIn > 0) expiresIn--;
+        if (resendIn > 0) resendIn--;
+        paint();
+      }, 1000);
+    }
+  }
+
+  // 5. Native-app Admin mobile navigation drawer
+  const adminSidebar = document.getElementById('adminSidebar');
+  const adminBackdrop = document.getElementById('adminDrawerBackdrop');
+  const adminOpenBtn = document.getElementById('adminDrawerOpen');
+  const adminCloseBtn = document.getElementById('adminDrawerClose');
+  const adminExtraOpenBtns = document.querySelectorAll('[data-open-admin-drawer="1"]');
+
+  if (adminSidebar && adminBackdrop) {
+    const setDrawer = (open) => {
+      adminSidebar.classList.toggle('drawer-open', open);
+      adminBackdrop.hidden = !open;
+      document.body.classList.toggle('drawer-locked', open);
+      adminOpenBtn?.setAttribute('aria-expanded', open ? 'true' : 'false');
+      if (open) {
+        adminCloseBtn?.focus();
+      }
+    };
+
+    adminOpenBtn?.addEventListener('click', () => setDrawer(true));
+    adminExtraOpenBtns.forEach((btn) => btn.addEventListener('click', () => setDrawer(true)));
+    adminCloseBtn?.addEventListener('click', () => setDrawer(false));
+    adminBackdrop.addEventListener('click', () => setDrawer(false));
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && adminSidebar.classList.contains('drawer-open')) {
+        setDrawer(false);
+      }
+    });
+  }
+
+  // 6. Accessible in-page confirmation modal for destructive forms (works in browsers & WebViews)
   const confirmForms = document.querySelectorAll('form[data-confirm]');
   if (confirmForms.length > 0) {
     let pendingForm = null;
@@ -86,7 +239,7 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  // 3. Admin Automatic PDF Text/OCR & Metadata Extraction
+  // 7. Admin Automatic PDF Text/OCR & Metadata Extraction
   const studyForm = document.getElementById('adminStudyForm');
   const pdfAutoInput = document.getElementById('pdfAutoExtractInput');
   const pdfExtractStatus = document.getElementById('pdfExtractStatus');
@@ -108,7 +261,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
       pdfExtractStatus.hidden = false;
       pdfExtractStatus.className = 'pdf-extract-status loading';
-      pdfExtractStatus.textContent = 'Extracting PDF text and metadata (running automatic Tesseract OCR if scanned)...';
+      pdfExtractStatus.textContent = 'Extracting full-document PDF text and metadata (running automatic Tesseract OCR if scanned)...';
 
       const formData = new FormData();
       formData.append('pdf_file', file);
@@ -144,7 +297,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const methodLabel = data.ocr_used
           ? 'Tesseract OCR (scanned PDF)'
-          : (data.extraction_method === 'digital' ? 'Digital PDF text' : 'No text detected');
+          : (data.extraction_method === 'digital' ? 'Full digital PDF text' : 'No text detected');
         const missing = Array.isArray(meta.missing_fields) ? meta.missing_fields : [];
 
         if (missing.length > 0) {
@@ -161,7 +314,7 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  // 4. Protected PDF Viewer (real PDF.js rendering + canvas-baked watermark + anti-scraping)
+  // 8. Protected PDF Viewer (real PDF.js rendering + canvas-baked watermark + anti-scraping)
   const pdfViewer = document.getElementById('protectedPdfViewer');
   const pdfCanvas = document.getElementById('pdfRenderCanvas');
   const pdfPage = document.getElementById('pdfPagePreview');
@@ -251,7 +404,6 @@ document.addEventListener('DOMContentLoaded', () => {
   };
 
   if (pdfViewer) {
-    // Anti-scraping, print, copy, and screenshot deterrents inside protected PDF viewer
     pdfViewer.addEventListener('contextmenu', (e) => e.preventDefault());
     pdfViewer.addEventListener('dragstart', (e) => e.preventDefault());
     pdfViewer.addEventListener('selectstart', (e) => e.preventDefault());
