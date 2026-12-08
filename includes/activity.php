@@ -2,11 +2,11 @@
 declare(strict_types=1);
 
 /**
- * User Activity Telemetry & Unusual Activity Detection Engine
+ * User Activity Telemetry, IP Geolocation (City, Province) & Unusual Activity Detection Engine
  * ISO/IEC 25010:2023 Security (Accountability & Non-repudiation)
  *
- * Captures client IP, proxy-resolved location, and parsed device/browser metadata,
- * and evaluates per-user activity logs for anomalous patterns.
+ * Captures client IP, approximate City & Province location (with DB caching), and parsed
+ * device/browser metadata, and evaluates per-user activity logs for anomalous patterns.
  */
 
 /**
@@ -70,44 +70,226 @@ function scholarlocal_parse_device_info(?string $userAgent = null): string
 }
 
 /**
- * Resolves a safe, non-blocking location string from reverse-proxy geolocation headers
- * (Cloudflare, Render, Vercel, AWS CloudFront) or local/private IP classification.
+ * Fast, non-blocking HTTP GET helper for IP geolocation lookup (1.5s strict timeout).
  */
-function scholarlocal_resolve_location(?string $ip = null): string
+function scholarlocal_geo_http_get(string $url): ?array
+{
+    $raw = false;
+    if (function_exists('curl_init')) {
+        $ch = @curl_init($url);
+        if ($ch !== false) {
+            curl_setopt_array($ch, [
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_FOLLOWLOCATION => true,
+                CURLOPT_CONNECTTIMEOUT_MS => 1200,
+                CURLOPT_TIMEOUT_MS     => 1800,
+                CURLOPT_USERAGENT      => 'ScholarLocal/1.3 (PUP-ITECH)',
+                CURLOPT_SSL_VERIFYPEER => true,
+            ]);
+            $raw = @curl_exec($ch);
+            $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            curl_close($ch);
+            if ($code < 200 || $code >= 300) {
+                $raw = false;
+            }
+        }
+    }
+
+    if (!is_string($raw) || $raw === '') {
+        $ctx = stream_context_create([
+            'http' => [
+                'method'  => 'GET',
+                'timeout' => 1.8,
+                'header'  => "User-Agent: ScholarLocal/1.3 (PUP-ITECH)\r\nAccept: application/json\r\n",
+            ],
+        ]);
+        $raw = @file_get_contents($url, false, $ctx);
+    }
+
+    if (!is_string($raw) || trim($raw) === '') {
+        return null;
+    }
+    $decoded = json_decode($raw, true);
+    return is_array($decoded) ? $decoded : null;
+}
+
+/**
+ * Formats City and Province/Region into a clean approximate location string.
+ */
+function scholarlocal_format_city_province(string $city, string $province, string $country = ''): string
+{
+    $clean = static function (string $val): string {
+        $val = trim(urldecode($val));
+        if ($val === '' || in_array(strtoupper($val), ['XX', 'T1', 'UNKNOWN', 'N/A', 'NULL'], true)) {
+            return '';
+        }
+        return $val;
+    };
+
+    $c = $clean($city);
+    $p = $clean($province);
+    $co = $clean($country);
+
+    if ($c !== '' && $p !== '') {
+        if (mb_strtolower($c) === mb_strtolower($p)) {
+            return mb_substr($co !== '' ? "{$c}, {$co}" : $c, 0, 120);
+        }
+        return mb_substr("{$c}, {$p}", 0, 120);
+    }
+    if ($c !== '' && $co !== '') {
+        return mb_substr("{$c}, {$co}", 0, 120);
+    }
+    if ($p !== '' && $co !== '') {
+        return mb_substr("{$p}, {$co}", 0, 120);
+    }
+    if ($c !== '') {
+        return mb_substr($c, 0, 120);
+    }
+    if ($p !== '') {
+        return mb_substr($p, 0, 120);
+    }
+    if ($co !== '') {
+        return mb_substr($co, 0, 120);
+    }
+    return '';
+}
+
+/**
+ * Looks up approximate "City, Province" for a public IP address with DB caching (7-day TTL).
+ */
+function scholarlocal_lookup_ip_geo(string $ip): string
+{
+    static $memCache = [];
+    if (isset($memCache[$ip])) {
+        return $memCache[$ip];
+    }
+
+    // Respect optional opt-out env var (e.g., for offline air-gapped deployments)
+    $geoDisabled = strtolower(trim((string) getenv('SCHOLARLOCAL_GEO_LOOKUP')));
+    if (in_array($geoDisabled, ['0', 'false', 'off', 'disabled'], true)) {
+        return 'External Network';
+    }
+
+    // 1. Check DB cache (ip_geo_cache)
+    $pdo = null;
+    try {
+        if (function_exists('get_db')) {
+            $pdo = get_db();
+            $stmt = $pdo->prepare('SELECT location, updated_at FROM ip_geo_cache WHERE ip_address = ? LIMIT 1');
+            $stmt->execute([$ip]);
+            $cached = $stmt->fetch();
+            if ($cached && !empty($cached['location'])) {
+                $age = time() - (strtotime((string) $cached['updated_at']) ?: 0);
+                if ($age < 86400 * 7) {
+                    $memCache[$ip] = (string) $cached['location'];
+                    return $memCache[$ip];
+                }
+            }
+        }
+    } catch (Throwable $ex) {
+        // Cache table unavailable; proceed gracefully
+    }
+
+    // 2. Query free, keyless HTTPS geolocation providers (fast timeout)
+    $resolved = '';
+    $encodedIp = rawurlencode($ip);
+
+    // Optional ipinfo.io token if configured on Render
+    $ipinfoToken = trim((string) getenv('IPINFO_TOKEN'));
+    if ($ipinfoToken !== '') {
+        $data = scholarlocal_geo_http_get("https://ipinfo.io/{$encodedIp}?token=" . rawurlencode($ipinfoToken));
+        if (is_array($data) && empty($data['bogon'])) {
+            $resolved = scholarlocal_format_city_province(
+                (string) ($data['city'] ?? ''),
+                (string) ($data['region'] ?? ''),
+                (string) ($data['country'] ?? '')
+            );
+        }
+    }
+
+    // Primary free HTTPS provider: ipwho.is (returns city + region/province)
+    if ($resolved === '') {
+        $data = scholarlocal_geo_http_get("https://ipwho.is/{$encodedIp}");
+        if (is_array($data) && !empty($data['success'])) {
+            $resolved = scholarlocal_format_city_province(
+                (string) ($data['city'] ?? ''),
+                (string) ($data['region'] ?? ''),
+                (string) ($data['country'] ?? '')
+            );
+        }
+    }
+
+    // Fallback provider: ip-api.com (returns city + regionName)
+    if ($resolved === '') {
+        $data = scholarlocal_geo_http_get("http://ip-api.com/json/{$encodedIp}?fields=status,city,regionName,country");
+        if (is_array($data) && ($data['status'] ?? '') === 'success') {
+            $resolved = scholarlocal_format_city_province(
+                (string) ($data['city'] ?? ''),
+                (string) ($data['regionName'] ?? ''),
+                (string) ($data['country'] ?? '')
+            );
+        }
+    }
+
+    if ($resolved === '') {
+        $resolved = 'External Network';
+    }
+
+    $memCache[$ip] = $resolved;
+
+    // 3. Persist resolved location in DB cache
+    if ($pdo instanceof PDO && $resolved !== 'External Network') {
+        try {
+            $sql = DB_DRIVER === 'sqlite'
+                ? 'INSERT OR REPLACE INTO ip_geo_cache (ip_address, location, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)'
+                : 'REPLACE INTO ip_geo_cache (ip_address, location, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)';
+            $pdo->prepare($sql)->execute([$ip, $resolved]);
+        } catch (Throwable $ex) {
+            // Non-fatal cache write error
+        }
+    }
+
+    return $resolved;
+}
+
+/**
+ * Resolves an approximate "City, Province" location string from reverse-proxy geolocation
+ * headers (Cloudflare, Vercel, CloudFront) or cached IP geolocation lookup.
+ */
+function scholarlocal_resolve_location(?string $ip = null, bool $allowRemoteLookup = true): string
 {
     $ip = trim((string) ($ip ?? (function_exists('scholarlocal_client_ip') ? scholarlocal_client_ip() : '127.0.0.1')));
 
-    // Check reverse-proxy geolocation headers first (zero external network latency)
-    $city = trim((string) (
-        $_SERVER['HTTP_CF_IPCITY']
-        ?? $_SERVER['HTTP_X_VERCEL_IP_CITY']
-        ?? $_SERVER['HTTP_CLOUDFRONT_VIEWER_CITY']
-        ?? $_SERVER['HTTP_X_GEO_CITY']
-        ?? ''
-    ));
-    $region = trim((string) (
-        $_SERVER['HTTP_CF_REGION']
-        ?? $_SERVER['HTTP_X_VERCEL_IP_COUNTRY_REGION']
-        ?? $_SERVER['HTTP_CLOUDFRONT_VIEWER_COUNTRY_REGION_NAME']
-        ?? $_SERVER['HTTP_X_GEO_REGION']
-        ?? ''
-    ));
-    $country = trim((string) (
-        $_SERVER['HTTP_CF_IPCOUNTRY']
-        ?? $_SERVER['HTTP_X_VERCEL_IP_COUNTRY']
-        ?? $_SERVER['HTTP_CLOUDFRONT_VIEWER_COUNTRY_NAME']
-        ?? $_SERVER['HTTP_CLOUDFRONT_VIEWER_COUNTRY']
-        ?? $_SERVER['HTTP_X_GEO_COUNTRY']
-        ?? ''
-    ));
+    // Check reverse-proxy geolocation headers first (zero latency, only when resolving current request IP)
+    $currentIp = function_exists('scholarlocal_client_ip') ? scholarlocal_client_ip() : '127.0.0.1';
+    if ($ip === $currentIp) {
+        $city = trim((string) (
+            $_SERVER['HTTP_CF_IPCITY']
+            ?? $_SERVER['HTTP_X_VERCEL_IP_CITY']
+            ?? $_SERVER['HTTP_CLOUDFRONT_VIEWER_CITY']
+            ?? $_SERVER['HTTP_X_GEO_CITY']
+            ?? ''
+        ));
+        $region = trim((string) (
+            $_SERVER['HTTP_CF_REGION']
+            ?? $_SERVER['HTTP_X_VERCEL_IP_COUNTRY_REGION']
+            ?? $_SERVER['HTTP_CLOUDFRONT_VIEWER_COUNTRY_REGION_NAME']
+            ?? $_SERVER['HTTP_X_GEO_REGION']
+            ?? ''
+        ));
+        $country = trim((string) (
+            $_SERVER['HTTP_CF_IPCOUNTRY']
+            ?? $_SERVER['HTTP_X_VERCEL_IP_COUNTRY']
+            ?? $_SERVER['HTTP_CLOUDFRONT_VIEWER_COUNTRY_NAME']
+            ?? $_SERVER['HTTP_CLOUDFRONT_VIEWER_COUNTRY']
+            ?? $_SERVER['HTTP_X_GEO_COUNTRY']
+            ?? ''
+        ));
 
-    $parts = array_values(array_unique(array_filter(
-        [$city, $region, $country],
-        static fn(string $v): bool => $v !== '' && strtoupper($v) !== 'XX' && strtoupper($v) !== 'T1'
-    )));
-
-    if (!empty($parts)) {
-        return mb_substr(implode(', ', $parts), 0, 120);
+        $headerLoc = scholarlocal_format_city_province($city, $region, $country);
+        if ($headerLoc !== '') {
+            return $headerLoc;
+        }
     }
 
     if ($ip === '127.0.0.1' || $ip === '::1') {
@@ -121,7 +303,57 @@ function scholarlocal_resolve_location(?string $ip = null): string
         return 'Private / Campus LAN';
     }
 
+    if ($allowRemoteLookup && filter_var($ip, FILTER_VALIDATE_IP) !== false) {
+        return scholarlocal_lookup_ip_geo($ip);
+    }
+
     return 'External Network';
+}
+
+/**
+ * Enriches legacy audit_logs rows that still have "External Network" or "Unknown"
+ * for public IPs (capped per request to stay fast) and persists the resolved City, Province.
+ *
+ * @param array<int, array<string, mixed>> $logs
+ */
+function scholarlocal_enrich_log_locations(PDO $pdo, array &$logs, int $maxRemoteLookups = 5): void
+{
+    $lookups = 0;
+    $resolvedByIp = [];
+    $updStmt = null;
+
+    foreach ($logs as &$log) {
+        $loc = trim((string) ($log['location'] ?? ''));
+        $ip = trim((string) ($log['ip_address'] ?? ''));
+        if ($ip === '' || !in_array($loc, ['', 'Unknown', 'External Network'], true)) {
+            continue;
+        }
+        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
+            continue;
+        }
+
+        if (!isset($resolvedByIp[$ip])) {
+            if ($lookups >= $maxRemoteLookups) {
+                continue;
+            }
+            $lookups++;
+            $resolvedByIp[$ip] = scholarlocal_lookup_ip_geo($ip);
+        }
+
+        $newLoc = $resolvedByIp[$ip];
+        if ($newLoc !== '' && $newLoc !== 'External Network') {
+            $log['location'] = $newLoc;
+            try {
+                if ($updStmt === null) {
+                    $updStmt = $pdo->prepare("UPDATE audit_logs SET location = ? WHERE ip_address = ? AND location IN ('', 'Unknown', 'External Network')");
+                }
+                $updStmt->execute([$newLoc, $ip]);
+            } catch (Throwable $ex) {
+                // Non-fatal backfill
+            }
+        }
+    }
+    unset($log);
 }
 
 /**
@@ -346,7 +578,7 @@ function analyze_user_unusual_activity(array $logs): array
 
     return [
         'risk_level'      => $riskLevel,
-        'score'           => $score,
+        'score'           => min(100, $score),
         'alerts'          => $alerts,
         'flagged_log_ids' => $flaggedLogIds,
     ];
@@ -407,7 +639,7 @@ function batch_user_risk_summaries(PDO $pdo, array $userIds): array
         $tid = ((string) ($row['target_type'] ?? '') === 'user') ? (int) ($row['target_id'] ?? 0) : 0;
         if ($uid > 0 && isset($result[$uid])) {
             $grouped[$uid][] = $row;
-        } elseif ($tid > 0 && isset($result[$tid])) {
+        } elseif ($uid === 0 && $tid > 0 && isset($result[$tid])) {
             $grouped[$tid][] = $row;
         }
     }

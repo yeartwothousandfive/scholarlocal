@@ -1,21 +1,143 @@
 /**
- * ScholarLocal Frontend Interactions (v1.2.0)
+ * ScholarLocal Frontend Interactions (v1.3.0)
  * Handles:
+ *  0. Global top loading progress bar & universal form/button busy feedback
  *  1. Browse filter auto-submit & mobile collapsible filter drawer
  *  2. Password visibility toggles
  *  3. Student / Faculty signup role toggle
  *  4. 6-digit OTP input boxes & expiry/resend timers
  *  5. Native-app Admin mobile navigation drawer
  *  6. Accessible in-page confirmation modal for destructive forms
- *  7. Admin automatic PDF/OCR metadata extraction
- *  8. Real PDF.js rendering with canvas-baked dynamic watermarking & anti-scraping
+ *  7. Dynamic multi-author text fields & Admin automatic PDF/OCR metadata extraction
+ *  8. Responsive mobile-safe PDF.js rendering with canvas-baked dynamic watermarking & anti-scraping
  */
 document.addEventListener('DOMContentLoaded', () => {
+  // 0. Global Top Loading Progress Bar & Universal Button Busy Indicator
+  let loaderEl = document.getElementById('slGlobalLoader');
+  if (!loaderEl) {
+    loaderEl = document.createElement('div');
+    loaderEl.id = 'slGlobalLoader';
+    loaderEl.className = 'sl-global-loader';
+    loaderEl.setAttribute('role', 'progressbar');
+    loaderEl.setAttribute('aria-label', 'Loading');
+    loaderEl.setAttribute('aria-hidden', 'true');
+    loaderEl.innerHTML = '<div class="sl-global-loader-bar"></div>';
+    document.body.prepend(loaderEl);
+  }
+
+  let pulseTimer = null;
+  const loader = {
+    start() {
+      if (pulseTimer) {
+        clearTimeout(pulseTimer);
+        pulseTimer = null;
+      }
+      loaderEl.classList.add('is-active');
+      loaderEl.setAttribute('aria-hidden', 'false');
+    },
+    done() {
+      if (pulseTimer) {
+        clearTimeout(pulseTimer);
+        pulseTimer = null;
+      }
+      loaderEl.classList.remove('is-active');
+      loaderEl.setAttribute('aria-hidden', 'true');
+    },
+    pulse(ms = 2200) {
+      this.start();
+      pulseTimer = setTimeout(() => this.done(), ms);
+    },
+  };
+  window.ScholarLocalLoader = loader;
+
+  const setButtonLoading = (btn, customLabel = '') => {
+    if (!btn || btn.dataset.slLoading === '1') return;
+    btn.dataset.slLoading = '1';
+    btn.dataset.slOrigHtml = btn.innerHTML;
+    btn.classList.add('is-loading');
+    const label = customLabel || btn.getAttribute('data-loading-label') || btn.textContent.trim() || 'Working...';
+    btn.innerHTML = `<span class="sl-btn-spinner" aria-hidden="true"></span><span>${label}</span>`;
+    // Defer disabling by 1 tick so form submission still includes button name/value
+    setTimeout(() => {
+      btn.disabled = true;
+    }, 0);
+  };
+
+  const resetAllLoadingStates = () => {
+    loader.done();
+    document.querySelectorAll('[data-sl-loading="1"]').forEach((btn) => {
+      if (btn.dataset.slOrigHtml !== undefined) {
+        btn.innerHTML = btn.dataset.slOrigHtml;
+      }
+      btn.disabled = false;
+      btn.classList.remove('is-loading');
+      delete btn.dataset.slLoading;
+    });
+  };
+
+  window.addEventListener('pageshow', resetAllLoadingStates);
+
+  // Track which submit button was clicked on multi-button forms (e.g., Approve / Deny)
+  document.addEventListener('click', (e) => {
+    const submitBtn = e.target.closest('button[type="submit"], input[type="submit"], button:not([type])');
+    if (submitBtn && submitBtn.form) {
+      submitBtn.form._lastSubmitter = submitBtn;
+    }
+
+    // Internal navigation link loading line
+    const link = e.target.closest('a[href]');
+    if (!link) return;
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    if (link.target === '_blank' || link.hasAttribute('download')) {
+      loader.pulse(1800);
+      return;
+    }
+    const href = link.getAttribute('href') || '';
+    if (!href || href.startsWith('#') || href.startsWith('javascript:') || href.startsWith('mailto:') || href.startsWith('tel:')) {
+      return;
+    }
+    if (link.getAttribute('data-download-link') === '1' || href.includes('download-pdf.php') || href.includes('export-audit.php')) {
+      loader.pulse(2400);
+      return;
+    }
+    try {
+      const dest = new URL(href, window.location.href);
+      if (dest.origin === window.location.origin) {
+        loader.start();
+      }
+    } catch (_) {
+      // Ignore malformed hrefs
+    }
+  });
+
+  // Universal form submit loading line & button spinner
+  document.addEventListener('submit', (e) => {
+    const form = e.target;
+    if (!(form instanceof HTMLFormElement)) return;
+    // Skip if a confirmation modal cancelled submission
+    if (e.defaultPrevented) return;
+    if (form.hasAttribute('data-confirm') && form.dataset.confirmed !== '1') return;
+
+    if (form.getAttribute('data-download-form') === '1') {
+      loader.pulse(2400);
+      return;
+    }
+
+    loader.start();
+    const submitter = e.submitter || form._lastSubmitter || form.querySelector('button[type="submit"]');
+    if (submitter && submitter.tagName === 'BUTTON') {
+      setButtonLoading(submitter);
+    }
+  });
+
   // 1. Auto-submit filter checkboxes on browse.php + mobile filter toggle
   const filterForm = document.getElementById('browseFilterForm');
   if (filterForm) {
     filterForm.querySelectorAll('input[type="checkbox"], select').forEach((el) => {
-      el.addEventListener('change', () => filterForm.submit());
+      el.addEventListener('change', () => {
+        loader.start();
+        filterForm.submit();
+      });
     });
   }
 
@@ -220,6 +342,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const formToSubmit = pendingForm;
       formToSubmit.dataset.confirmed = '1';
       closeModal();
+      loader.start();
       formToSubmit.submit();
     });
 
@@ -239,10 +362,107 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  // 7. Admin Automatic PDF Text/OCR & Metadata Extraction
+  // 7. Dynamic Multi-Author Fields & Admin Automatic PDF Text/OCR Metadata Extraction
+  const authorsListEl = document.getElementById('authorsList');
+  const addAuthorBtn = document.getElementById('addAuthorBtn');
+  const authorsCountBadge = document.getElementById('authorsCountBadge');
+
+  const createAuthorRow = (val = '', idx = 1) => {
+    const row = document.createElement('div');
+    row.className = 'author-input-row';
+
+    const badge = document.createElement('span');
+    badge.className = 'author-index';
+    badge.setAttribute('aria-hidden', 'true');
+    badge.textContent = String(idx);
+
+    const input = document.createElement('input');
+    input.name = 'authors[]';
+    input.type = 'text';
+    input.maxLength = 120;
+    input.required = idx === 1;
+    input.value = val;
+    input.placeholder = `Author ${idx} (e.g., Dela Cruz, Juan M.)`;
+    input.setAttribute('aria-label', `Author ${idx}`);
+
+    const removeBtn = document.createElement('button');
+    removeBtn.type = 'button';
+    removeBtn.className = 'author-remove-btn';
+    removeBtn.setAttribute('aria-label', 'Remove author');
+    removeBtn.title = 'Remove author';
+    removeBtn.innerHTML = '&times;';
+
+    row.appendChild(badge);
+    row.appendChild(input);
+    row.appendChild(removeBtn);
+    return row;
+  };
+
+  const syncAuthorsRows = () => {
+    if (!authorsListEl) return;
+    const rows = Array.from(authorsListEl.querySelectorAll('.author-input-row'));
+    rows.forEach((row, i) => {
+      const idx = i + 1;
+      const badge = row.querySelector('.author-index');
+      const inp = row.querySelector('input');
+      const rem = row.querySelector('.author-remove-btn');
+      if (badge) badge.textContent = String(idx);
+      if (inp) {
+        inp.required = i === 0;
+        inp.placeholder = `Author ${idx} (e.g., Dela Cruz, Juan M.)`;
+        inp.setAttribute('aria-label', `Author ${idx}`);
+      }
+      if (rem) {
+        rem.disabled = rows.length <= 1;
+      }
+    });
+    if (authorsCountBadge) {
+      authorsCountBadge.textContent = `(${rows.length})`;
+    }
+  };
+
+  const setAuthorsList = (list) => {
+    if (!authorsListEl) return;
+    const cleaned = Array.isArray(list)
+      ? list.map((a) => String(a || '').trim()).filter((a) => a !== '')
+      : [];
+    const values = cleaned.length > 0 ? cleaned : [''];
+    authorsListEl.innerHTML = '';
+    values.forEach((name, idx) => {
+      authorsListEl.appendChild(createAuthorRow(name, idx + 1));
+    });
+    syncAuthorsRows();
+  };
+
+  if (authorsListEl) {
+    syncAuthorsRows();
+    addAuthorBtn?.addEventListener('click', () => {
+      const nextIdx = authorsListEl.querySelectorAll('.author-input-row').length + 1;
+      const newRow = createAuthorRow('', nextIdx);
+      authorsListEl.appendChild(newRow);
+      syncAuthorsRows();
+      newRow.querySelector('input')?.focus();
+    });
+    authorsListEl.addEventListener('click', (e) => {
+      const btn = e.target.closest('.author-remove-btn');
+      if (!btn) return;
+      const rows = authorsListEl.querySelectorAll('.author-input-row');
+      const row = btn.closest('.author-input-row');
+      if (!row) return;
+      if (rows.length <= 1) {
+        const inp = row.querySelector('input');
+        if (inp) inp.value = '';
+      } else {
+        row.remove();
+      }
+      syncAuthorsRows();
+    });
+  }
+
   const studyForm = document.getElementById('adminStudyForm');
   const pdfAutoInput = document.getElementById('pdfAutoExtractInput');
   const pdfExtractStatus = document.getElementById('pdfExtractStatus');
+  const extractTokenInput = document.getElementById('extractTokenInput');
 
   if (studyForm && pdfAutoInput && pdfExtractStatus) {
     const extractUrl = studyForm.getAttribute('data-extract-url') || '';
@@ -252,6 +472,10 @@ document.addEventListener('DOMContentLoaded', () => {
       const file = pdfAutoInput.files && pdfAutoInput.files[0];
       if (!file || !extractUrl) return;
 
+      if (extractTokenInput) {
+        extractTokenInput.value = '';
+      }
+
       if (file.size > 20 * 1024 * 1024) {
         pdfExtractStatus.hidden = false;
         pdfExtractStatus.className = 'pdf-extract-status error';
@@ -259,9 +483,23 @@ document.addEventListener('DOMContentLoaded', () => {
         return;
       }
 
+      loader.start();
+      const startedAt = Date.now();
       pdfExtractStatus.hidden = false;
       pdfExtractStatus.className = 'pdf-extract-status loading';
-      pdfExtractStatus.textContent = 'Extracting full-document PDF text and metadata (running automatic Tesseract OCR if scanned)...';
+      pdfExtractStatus.innerHTML =
+        '<div class="sl-inline-progress"><div class="sl-inline-progress-bar"></div></div>' +
+        '<span class="sl-extract-msg">Extracting full-document PDF text, authors, and abstract (0s)...</span>';
+
+      const msgSpan = pdfExtractStatus.querySelector('.sl-extract-msg');
+      const timerId = setInterval(() => {
+        const secs = Math.floor((Date.now() - startedAt) / 1000);
+        if (msgSpan) {
+          msgSpan.textContent = secs >= 4
+            ? `Extracting full-document PDF text & running OCR if scanned (${secs}s)...`
+            : `Extracting full-document PDF text, authors, and abstract (${secs}s)...`;
+        }
+      }, 1000);
 
       const formData = new FormData();
       formData.append('pdf_file', file);
@@ -280,6 +518,10 @@ document.addEventListener('DOMContentLoaded', () => {
           throw new Error(data.error || 'Could not extract PDF metadata.');
         }
 
+        if (extractTokenInput && data.extract_token) {
+          extractTokenInput.value = String(data.extract_token);
+        }
+
         const meta = data.metadata || {};
         const setField = (selector, val) => {
           const el = studyForm.querySelector(selector);
@@ -289,32 +531,51 @@ document.addEventListener('DOMContentLoaded', () => {
         };
 
         setField('input[name="title"]', meta.title);
-        setField('input[name="authors"]', meta.authors);
         setField('select[name="program"]', meta.program);
         setField('input[name="year"]', meta.year);
         setField('input[name="keywords"]', meta.keywords);
         setField('textarea[name="abstract"]', meta.abstract);
 
+        // Populate dynamic multi-author text fields automatically
+        if (Array.isArray(meta.authors_list) && meta.authors_list.length > 0) {
+          setAuthorsList(meta.authors_list);
+        } else if (meta.authors && String(meta.authors).trim() !== '') {
+          setAuthorsList([String(meta.authors).trim()]);
+        }
+
         const methodLabel = data.ocr_used
           ? 'Tesseract OCR (scanned PDF)'
           : (data.extraction_method === 'digital' ? 'Full digital PDF text' : 'No text detected');
         const missing = Array.isArray(meta.missing_fields) ? meta.missing_fields : [];
+        const authorCount = Array.isArray(meta.authors_list) ? meta.authors_list.length : 0;
+        const absSourceMap = {
+          background: ' (abstract filled from Background of the Study)',
+          summary: ' (abstract filled from Executive/Project Summary)',
+          introduction: ' (abstract filled from Introduction)',
+          rationale: ' (abstract filled from Rationale/Overview)',
+          fallback_prose: ' (abstract filled from opening study summary)',
+        };
+        const absNote = absSourceMap[meta.abstract_source] || '';
+        const secLabel = data.elapsed_ms ? ` in ${(data.elapsed_ms / 1000).toFixed(2)}s` : '';
 
         if (missing.length > 0) {
           pdfExtractStatus.className = 'pdf-extract-status warning';
-          pdfExtractStatus.textContent = `Extracted ${data.char_count || 0} chars via ${methodLabel}. Review and complete missing fields manually: ${missing.join(', ')}.`;
+          pdfExtractStatus.textContent = `Extracted ${data.char_count || 0} chars${secLabel} via ${methodLabel} (${authorCount} author${authorCount === 1 ? '' : 's'} detected)${absNote}. Complete missing fields manually: ${missing.join(', ')}.`;
         } else {
           pdfExtractStatus.className = 'pdf-extract-status success';
-          pdfExtractStatus.textContent = `Auto-populated all metadata (${data.char_count || 0} chars via ${methodLabel}). Please validate before publishing.`;
+          pdfExtractStatus.textContent = `Auto-populated all metadata${secLabel} (${data.char_count || 0} chars, ${authorCount} author${authorCount === 1 ? '' : 's'} via ${methodLabel})${absNote}. Validate before publishing.`;
         }
       } catch (err) {
         pdfExtractStatus.className = 'pdf-extract-status error';
         pdfExtractStatus.textContent = `${err.message || 'Automatic extraction failed.'} Please enter metadata manually as fallback.`;
+      } finally {
+        clearInterval(timerId);
+        loader.done();
       }
     });
   }
 
-  // 8. Protected PDF Viewer (real PDF.js rendering + canvas-baked watermark + anti-scraping)
+  // 8. Protected PDF Viewer (responsive mobile fit-to-width + canvas-baked watermark + anti-scraping)
   const pdfViewer = document.getElementById('protectedPdfViewer');
   const pdfCanvas = document.getElementById('pdfRenderCanvas');
   const pdfPage = document.getElementById('pdfPagePreview');
@@ -345,13 +606,14 @@ document.addEventListener('DOMContentLoaded', () => {
   const bakeCanvasWatermark = (ctx, width, height, text) => {
     if (!text) return;
     ctx.save();
-    ctx.font = '600 13px "Source Sans 3", sans-serif';
+    const fontSize = Math.max(11, Math.round(width / 55));
+    ctx.font = `600 ${fontSize}px "Source Sans 3", sans-serif`;
     ctx.fillStyle = 'rgba(104, 15, 29, 0.14)';
     ctx.textAlign = 'center';
     ctx.translate(width / 2, height / 2);
     ctx.rotate(-Math.PI / 6);
-    const stepX = 380;
-    const stepY = 160;
+    const stepX = Math.max(260, Math.round(width * 0.55));
+    const stepY = Math.max(120, Math.round(height * 0.22));
     for (let y = -height; y <= height; y += stepY) {
       for (let x = -width; x <= width; x += stepX) {
         ctx.fillText(text, x, y);
@@ -365,13 +627,25 @@ document.addEventListener('DOMContentLoaded', () => {
     isRendering = true;
     const watermarkText = pdfViewer ? (pdfViewer.getAttribute('data-watermark') || '') : '';
     pdfDoc.getPage(num).then((page) => {
-      const scale = (zoom / 100) * 1.25;
-      const viewport = page.getViewport({ scale });
-      const ctx = pdfCanvas.getContext('2d');
-      pdfCanvas.height = viewport.height;
-      pdfCanvas.width = viewport.width;
+      const baseViewport = page.getViewport({ scale: 1.0 });
+      const canvasHost = pdfCanvas.parentElement;
+      const hostStyle = canvasHost ? window.getComputedStyle(canvasHost) : null;
+      const padX = hostStyle ? (parseFloat(hostStyle.paddingLeft || '0') + parseFloat(hostStyle.paddingRight || '0')) : 24;
+      const availWidth = Math.max(240, (canvasHost ? canvasHost.clientWidth : window.innerWidth) - padX);
+      const fitScale = Math.min(1.25, availWidth / baseViewport.width);
+      const cssScale = fitScale * (zoom / 100);
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
-      const renderTask = page.render({ canvasContext: ctx, viewport });
+      const cssViewport = page.getViewport({ scale: cssScale });
+      const renderViewport = page.getViewport({ scale: cssScale * dpr });
+
+      const ctx = pdfCanvas.getContext('2d');
+      pdfCanvas.width = Math.floor(renderViewport.width);
+      pdfCanvas.height = Math.floor(renderViewport.height);
+      pdfCanvas.style.width = `${Math.floor(cssViewport.width)}px`;
+      pdfCanvas.style.height = `${Math.floor(cssViewport.height)}px`;
+
+      const renderTask = page.render({ canvasContext: ctx, viewport: renderViewport });
       return renderTask.promise.then(() => {
         bakeCanvasWatermark(ctx, pdfCanvas.width, pdfCanvas.height, watermarkText);
       });
@@ -438,6 +712,7 @@ document.addEventListener('DOMContentLoaded', () => {
       window.pdfjsLib.GlobalWorkerOptions.workerSrc =
         'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js';
 
+      loader.start();
       window.pdfjsLib.getDocument({ url: pdfUrl, withCredentials: true }).promise
         .then((doc) => {
           pdfDoc = doc;
@@ -450,7 +725,20 @@ document.addEventListener('DOMContentLoaded', () => {
         })
         .catch(() => {
           updateToolbar();
+        })
+        .finally(() => {
+          loader.done();
         });
+
+      // Re-fit PDF canvas cleanly when rotating mobile device or resizing window
+      let resizeTimer = null;
+      let lastWidth = window.innerWidth;
+      window.addEventListener('resize', () => {
+        if (!pdfDoc || Math.abs(window.innerWidth - lastWidth) < 24) return;
+        lastWidth = window.innerWidth;
+        clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(() => queueRenderPage(currentPage), 220);
+      });
     } else {
       updateToolbar();
     }

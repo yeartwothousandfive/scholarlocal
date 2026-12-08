@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 require_once dirname(__DIR__) . '/includes/auth.php';
 require_once dirname(__DIR__) . '/includes/mailer.php';
+require_once dirname(__DIR__) . '/includes/pdf_parser.php';
 
 scholarlocal_send_no_cache_headers();
 
@@ -13,7 +14,7 @@ $pdo = get_db();
 $section = (string) ($_GET['section'] ?? 'overview');
 $allowedSections = $isSuper
     ? ['overview', 'requests', 'repository', 'users', 'settings', 'audit']
-    : ['overview', 'requests', 'repository'];
+    : ['overview', 'requests', 'repository', 'audit'];
 if (!in_array($section, $allowedSections, true)) {
     $section = 'overview';
 }
@@ -42,6 +43,9 @@ if (isset($_GET['notice'])) {
         'invalid'            => ['Please complete all required fields.', 'error'],
         'pdf_invalid'        => ['Uploaded file is not a valid PDF document.', 'error'],
         'pdf_too_large'      => ['Uploaded PDF exceeds the 20 MB maximum file size.', 'error'],
+        'profile_req_approved' => ['Profile correction request approved and user record updated.', 'info'],
+        'profile_req_denied'   => ['Profile correction request denied.', 'info'],
+        'profile_id_conflict'  => ['Cannot approve request: the requested Student/Employee ID is already in use by another account.', 'error'],
     ];
     if (isset($map[(string) $_GET['notice']])) {
         [$notice, $noticeType] = $map[(string) $_GET['notice']];
@@ -158,6 +162,18 @@ $pendingRequests = (int) $pdo->query("SELECT COUNT(*) FROM download_requests WHE
 $approvedRequests = (int) $pdo->query("SELECT COUNT(*) FROM download_requests WHERE status = 'approved'")->fetchColumn();
 $deniedRequests = (int) $pdo->query("SELECT COUNT(*) FROM download_requests WHERE status = 'denied'")->fetchColumn();
 $activeUsers = (int) $pdo->query("SELECT COUNT(*) FROM users WHERE account_status = 'active'")->fetchColumn();
+$pendingProfileRequestsCount = $isSuper
+    ? (int) $pdo->query("SELECT COUNT(*) FROM profile_change_requests WHERE status = 'pending'")->fetchColumn()
+    : 0;
+$profileChangeRequests = ($isSuper && $section === 'users')
+    ? $pdo->query(
+        "SELECT pr.*, u.full_name AS current_full_name, u.student_id AS current_student_id, u.program AS current_program, u.email AS user_email
+         FROM profile_change_requests pr
+         JOIN users u ON u.id = pr.user_id
+         ORDER BY CASE WHEN pr.status = 'pending' THEN 0 ELSE 1 END, pr.id DESC
+         LIMIT 50"
+    )->fetchAll()
+    : [];
 
 $studies = ($section === 'repository')
     ? $pdo->query('SELECT * FROM studies ORDER BY id DESC')->fetchAll()
@@ -194,11 +210,14 @@ if (!empty($usersList)) {
 $settings = ($isSuper && $section === 'settings')
     ? $pdo->query('SELECT * FROM system_settings ORDER BY setting_key ASC')->fetchAll()
     : [];
-$auditLogs = ($isSuper && $section === 'audit')
+$auditLogs = ($section === 'audit')
     ? $pdo->query(
         'SELECT a.*, u.full_name, u.email FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id ORDER BY a.id DESC LIMIT 100'
     )->fetchAll()
     : [];
+if (!empty($auditLogs)) {
+    scholarlocal_enrich_log_locations($pdo, $auditLogs, 5);
+}
 
 $mailTransport = get_mailer_transport();
 $smtpConfigured = $mailTransport !== 'none';
@@ -254,10 +273,15 @@ $sectionTitles = [
             </a>
             <a class="<?= $section === 'repository' ? 'active' : '' ?>" <?= $section === 'repository' ? 'aria-current="page"' : '' ?> href="<?= e(url('admin/index.php?section=repository')) ?>">Repository &amp; Upload</a>
             <?php if ($isSuper): ?>
-                <a class="<?= $section === 'users' ? 'active' : '' ?>" <?= $section === 'users' ? 'aria-current="page"' : '' ?> href="<?= e(url('admin/index.php?section=users')) ?>">User management</a>
+                <a class="<?= $section === 'users' ? 'active' : '' ?>" <?= $section === 'users' ? 'aria-current="page"' : '' ?> href="<?= e(url('admin/index.php?section=users')) ?>">
+                    User management
+                    <?php if ($pendingProfileRequestsCount > 0): ?>
+                        <span class="menu-count"><?= $pendingProfileRequestsCount ?></span>
+                    <?php endif; ?>
+                </a>
                 <a class="<?= $section === 'settings' ? 'active' : '' ?>" <?= $section === 'settings' ? 'aria-current="page"' : '' ?> href="<?= e(url('admin/index.php?section=settings')) ?>">System settings</a>
-                <a class="<?= $section === 'audit' ? 'active' : '' ?>" <?= $section === 'audit' ? 'aria-current="page"' : '' ?> href="<?= e(url('admin/index.php?section=audit')) ?>">Audit logs</a>
             <?php endif; ?>
+            <a class="<?= $section === 'audit' ? 'active' : '' ?>" <?= $section === 'audit' ? 'aria-current="page"' : '' ?> href="<?= e(url('admin/index.php?section=audit')) ?>">Audit logs</a>
             <a href="<?= e(url('account.php')) ?>">Account settings</a>
         </nav>
         <a class="admin-signout" href="<?= e(url('logout.php?token=' . urlencode(csrf_token()))) ?>">Sign out</a>
@@ -279,7 +303,7 @@ $sectionTitles = [
                     <strong><?= e($admin['full_name']) ?></strong>
                     <small><?= e(role_label($admin['role'])) ?></small>
                 </span>
-                <div><?= e(strtoupper(substr($admin['full_name'], 0, 2))) ?></div>
+                <div><?= e(strtoupper(mb_substr($admin['full_name'], 0, 2, 'UTF-8'))) ?></div>
             </a>
         </header>
 
@@ -408,6 +432,7 @@ $sectionTitles = [
                     <?php if ($editStudy): ?>
                         <input type="hidden" name="study_id" value="<?= (int) $editStudy['id'] ?>">
                     <?php endif; ?>
+                    <input type="hidden" name="extract_token" id="extractTokenInput" value="">
                     <div class="full pdf-auto-extract-box">
                         <label for="pdfAutoExtractInput">
                             <strong>Full-Text PDF (All-Pages Auto-Extract &amp; Tesseract OCR)</strong>
@@ -420,10 +445,30 @@ $sectionTitles = [
                         Study Title
                         <input name="title" type="text" maxlength="255" required value="<?= e($editStudy['title'] ?? '') ?>" placeholder="Full approved capstone or thesis title">
                     </label>
-                    <label>
-                        Authors
-                        <input name="authors" type="text" maxlength="255" required value="<?= e($editStudy['authors'] ?? '') ?>" placeholder="Surname, First M., ...">
-                    </label>
+                    <?php
+                    $editAuthorsList = !empty($editStudy['authors'])
+                        ? pdf_split_authors_string((string) $editStudy['authors'])
+                        : [];
+                    if (empty($editAuthorsList)) {
+                        $editAuthorsList = [''];
+                    }
+                    ?>
+                    <div class="full authors-field-group" id="authorsFieldGroup">
+                        <div class="authors-field-head">
+                            <span class="field-group-label">Authors <small id="authorsCountBadge">(<?= count(array_filter($editAuthorsList)) ?: 1 ?>)</small></span>
+                            <button type="button" class="outline-button authors-add-btn" id="addAuthorBtn">+ Add Author</button>
+                        </div>
+                        <div class="authors-list" id="authorsList">
+                            <?php foreach ($editAuthorsList as $aIdx => $aVal): ?>
+                                <div class="author-input-row">
+                                    <span class="author-index" aria-hidden="true"><?= $aIdx + 1 ?></span>
+                                    <input name="authors[]" type="text" maxlength="120" required value="<?= e($aVal) ?>" placeholder="Author <?= $aIdx + 1 ?> (e.g., Dela Cruz, Juan M.)" aria-label="Author <?= $aIdx + 1 ?>">
+                                    <button type="button" class="author-remove-btn" aria-label="Remove author" title="Remove author">&times;</button>
+                                </div>
+                            <?php endforeach; ?>
+                        </div>
+                        <small class="field-help-note">Uploading a PDF automatically creates one text field per detected author. You can also add or remove authors manually.</small>
+                    </div>
                     <label>
                         Diploma Program
                         <select name="program" required>
@@ -454,7 +499,7 @@ $sectionTitles = [
                         <textarea name="abstract" required placeholder="Enter the study abstract for TF-IDF indexing and preview..."><?= e($editStudy['abstract'] ?? '') ?></textarea>
                     </label>
                     <div class="full">
-                        <button class="save-settings" type="submit"><?= $editStudy ? 'Save Changes & Re-Index' : 'Publish & Index Study' ?></button>
+                        <button class="save-settings" type="submit" data-loading-label="<?= $editStudy ? 'Saving & re-indexing study...' : 'Publishing & indexing study...' ?>"><?= $editStudy ? 'Save Changes & Re-Index' : 'Publish & Index Study' ?></button>
                     </div>
                 </form>
             </section>
@@ -468,7 +513,7 @@ $sectionTitles = [
                     <form method="post" action="<?= e(url('api/study-action.php')) ?>">
                         <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
                         <input type="hidden" name="action" value="recalculate_idf">
-                        <button class="outline-button" type="submit">Re-Index Full PDFs &amp; Global IDF</button>
+                        <button class="outline-button" type="submit" data-loading-label="Re-indexing full PDFs &amp; global IDF...">Re-Index Full PDFs &amp; Global IDF</button>
                     </form>
                 </div>
                 <div class="admin-table-wrap">
@@ -588,6 +633,74 @@ $sectionTitles = [
                 </details>
             </section>
 
+            <!-- Student / Faculty Profile Correction Requests -->
+            <section class="admin-panel">
+                <div class="panel-heading">
+                    <div>
+                        <p class="eyebrow maroon">PROFILE CORRECTION QUEUE</p>
+                        <h2>Profile &amp; name correction requests (<?= $pendingProfileRequestsCount ?> pending)</h2>
+                    </div>
+                </div>
+                <div class="admin-table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Account</th>
+                                <th>Current Details</th>
+                                <th>Requested Changes</th>
+                                <th>Reason</th>
+                                <th>Status</th>
+                                <th>Action</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <?php if (empty($profileChangeRequests)): ?>
+                                <tr><td class="empty-table" colspan="6">No profile correction requests have been submitted yet.</td></tr>
+                            <?php else: ?>
+                                <?php foreach ($profileChangeRequests as $pr): ?>
+                                    <?php $reqFull = format_full_name((string) $pr['requested_first_name'], (string) $pr['requested_middle_name'], (string) $pr['requested_last_name']); ?>
+                                    <tr>
+                                        <td>
+                                            <strong><a class="user-inspect-link" href="<?= e(url('admin/user-activity.php?id=' . (int) $pr['user_id'])) ?>"><?= e((string) $pr['current_full_name']) ?></a></strong>
+                                            <small><?= e((string) $pr['user_email']) ?></small>
+                                        </td>
+                                        <td>
+                                            <strong><?= e((string) $pr['current_full_name']) ?></strong>
+                                            <small><?= e((string) $pr['current_student_id']) ?> &middot; <?= e((string) $pr['current_program']) ?></small>
+                                        </td>
+                                        <td>
+                                            <strong><?= e($reqFull) ?></strong>
+                                            <small><?= e((string) $pr['requested_student_id']) ?> &middot; <?= e((string) $pr['requested_program']) ?></small>
+                                        </td>
+                                        <td>
+                                            <?= e((string) $pr['reason']) ?>
+                                            <?php if (!empty($pr['review_note'])): ?>
+                                                <small>Review note: <?= e((string) $pr['review_note']) ?></small>
+                                            <?php endif; ?>
+                                        </td>
+                                        <td><span class="status <?= e((string) $pr['status']) ?>"><?= e((string) $pr['status']) ?></span></td>
+                                        <td>
+                                            <?php if ($pr['status'] === 'pending'): ?>
+                                                <form class="request-actions" method="post" action="<?= e(url('api/profile-change-request.php')) ?>">
+                                                    <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
+                                                    <input type="hidden" name="action" value="review">
+                                                    <input type="hidden" name="request_id" value="<?= (int) $pr['id'] ?>">
+                                                    <input class="admin-inline-note" type="text" name="review_note" maxlength="255" placeholder="Optional note">
+                                                    <button class="approve-action" type="submit" name="decision" value="approved">Approve &amp; Apply</button>
+                                                    <button class="deny-action" type="submit" name="decision" value="denied">Deny</button>
+                                                </form>
+                                            <?php else: ?>
+                                                <a class="table-link-btn" href="<?= e(url('admin/user-activity.php?id=' . (int) $pr['user_id'])) ?>">View Profile</a>
+                                            <?php endif; ?>
+                                        </td>
+                                    </tr>
+                                <?php endforeach; ?>
+                            <?php endif; ?>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+
             <!-- Users Directory (Click user to view Activity Log, Unusual Activity Detection, Role Editor & Actions) -->
             <section class="admin-panel">
                 <div class="panel-heading">
@@ -704,13 +817,27 @@ $sectionTitles = [
             </section>
         <?php endif; ?>
 
-        <?php if ($isSuper && $section === 'audit'): ?>
+        <?php if ($section === 'audit'): ?>
             <section class="admin-panel">
                 <div class="panel-heading">
                     <div>
                         <p class="eyebrow maroon">RBAC &amp; SECURITY TELEMETRY</p>
                         <h2>Recent audit logs (last 100 events)</h2>
                     </div>
+                    <form class="audit-export-bar" method="get" action="<?= e(url('api/export-audit.php')) ?>" data-download-form="1">
+                        <label class="audit-date-field">
+                            <span>From</span>
+                            <input type="date" name="date_from" aria-label="Export from date">
+                        </label>
+                        <label class="audit-date-field">
+                            <span>To</span>
+                            <input type="date" name="date_to" aria-label="Export to date">
+                        </label>
+                        <button class="save-settings audit-export-btn" type="submit">
+                            <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m-5-5 5 5 5-5M5 21h14"/></svg>
+                            Export to Excel (.xlsx)
+                        </button>
+                    </form>
                 </div>
                 <div class="admin-table-wrap">
                     <table>
@@ -732,8 +859,10 @@ $sectionTitles = [
                                     <tr>
                                         <td><?= e(date('M j, Y g:i A', strtotime((string) $log['created_at']))) ?></td>
                                         <td>
-                                            <?php if (!empty($log['user_id'])): ?>
+                                            <?php if (!empty($log['user_id']) && $isSuper): ?>
                                                 <strong><a class="user-inspect-link" href="<?= e(url('admin/user-activity.php?id=' . (int) $log['user_id'])) ?>"><?= e($log['full_name'] ?: 'User #' . (int) $log['user_id']) ?></a></strong>
+                                            <?php elseif (!empty($log['user_id'])): ?>
+                                                <strong><?= e($log['full_name'] ?: 'User #' . (int) $log['user_id']) ?></strong>
                                             <?php else: ?>
                                                 <strong>System / Deleted User</strong>
                                             <?php endif; ?>

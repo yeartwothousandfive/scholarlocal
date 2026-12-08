@@ -2,12 +2,15 @@
 declare(strict_types=1);
 
 /**
- * Admin AJAX endpoint: Automatically extracts text (digital or Tesseract OCR)
+ * Admin AJAX endpoint: Automatically extracts text (digital or parallel Tesseract OCR)
  * and academic metadata from an uploaded PDF without manual typing.
+ * Caches extracted text briefly by SHA-256 token so `api/study-save.php` does not
+ * re-run PDF/OCR extraction a second time when publishing.
  */
 require_once dirname(__DIR__) . '/includes/auth.php';
 require_once dirname(__DIR__) . '/includes/pdf_parser.php';
 
+@set_time_limit(240);
 header('Content-Type: application/json; charset=utf-8');
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
@@ -62,7 +65,9 @@ if ($header !== '%PDF-') {
     exit;
 }
 
+$tStart = microtime(true);
 $result = extract_pdf_with_metadata($tmpPath);
+$elapsedMs = round((microtime(true) - $tStart) * 1000, 1);
 $meta = $result['metadata'] ?? [];
 
 // Normalize program code against ITECH_PROGRAMS
@@ -71,12 +76,42 @@ if (!array_key_exists($program, ITECH_PROGRAMS)) {
     $program = '';
 }
 
+$authorsList = isset($meta['authors_list']) && is_array($meta['authors_list'])
+    ? array_values(array_filter(array_map('trim', $meta['authors_list']), static fn(string $a): bool => $a !== ''))
+    : pdf_split_authors_string((string) ($meta['authors'] ?? ''));
+
+// Cache extracted full text by SHA-256 + random token so study-save.php can skip re-extracting
+$extractToken = '';
+try {
+    // Cleanup stale cache files (> 1 hour old)
+    foreach (glob(sys_get_temp_dir() . '/sl_extract_*.json') ?: [] as $oldCache) {
+        if ((time() - (@filemtime($oldCache) ?: 0)) > 3600) {
+            @unlink($oldCache);
+        }
+    }
+    $sha256 = @hash_file('sha256', $tmpPath) ?: '';
+    if ($sha256 !== '') {
+        $extractToken = bin2hex(random_bytes(16));
+        $cachePath = sys_get_temp_dir() . '/sl_extract_' . $extractToken . '.json';
+        @file_put_contents($cachePath, json_encode([
+            'sha256'            => $sha256,
+            'user_id'           => (int) $admin['id'],
+            'extraction_method' => (string) ($result['extraction_method'] ?? 'digital'),
+            'text'              => (string) ($result['text'] ?? ''),
+            'metadata'          => $meta,
+            'created_at'        => time(),
+        ], JSON_UNESCAPED_UNICODE));
+    }
+} catch (Throwable $ignore) {
+    $extractToken = '';
+}
+
 log_audit(
     (int) $admin['id'],
     'PDF_AUTO_EXTRACTED',
     'study',
     null,
-    sprintf('Method=%s, chars=%d', (string) ($result['extraction_method'] ?? 'none'), (int) ($result['char_count'] ?? 0))
+    sprintf('Method=%s, chars=%d, authors=%d, time=%.1fms', (string) ($result['extraction_method'] ?? 'none'), (int) ($result['char_count'] ?? 0), count($authorsList), $elapsedMs)
 );
 
 echo json_encode([
@@ -84,15 +119,19 @@ echo json_encode([
     'extraction_method'     => $result['extraction_method'] ?? 'none',
     'ocr_used'              => (bool) ($result['ocr_used'] ?? false),
     'char_count'            => (int) ($result['char_count'] ?? 0),
+    'elapsed_ms'            => $elapsedMs,
+    'extract_token'         => $extractToken,
     'needs_manual_fallback' => (bool) ($result['needs_manual_fallback'] ?? true),
     'metadata'              => [
-        'title'          => (string) ($meta['title'] ?? ''),
-        'authors'        => (string) ($meta['authors'] ?? ''),
-        'year'           => $meta['year'] ?? null,
-        'program'        => $program,
-        'keywords'       => (string) ($meta['keywords'] ?? ''),
-        'abstract'       => (string) ($meta['abstract'] ?? ''),
-        'missing_fields' => $meta['missing_fields'] ?? [],
+        'title'           => (string) ($meta['title'] ?? ''),
+        'authors'         => (string) ($meta['authors'] ?? ''),
+        'authors_list'    => $authorsList,
+        'year'            => $meta['year'] ?? null,
+        'program'         => $program,
+        'keywords'        => (string) ($meta['keywords'] ?? ''),
+        'abstract'        => (string) ($meta['abstract'] ?? ''),
+        'abstract_source' => (string) ($meta['abstract_source'] ?? ''),
+        'missing_fields'  => $meta['missing_fields'] ?? [],
     ],
     'text_preview'          => mb_substr((string) ($result['text'] ?? ''), 0, 600),
 ], JSON_UNESCAPED_UNICODE);

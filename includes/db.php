@@ -161,10 +161,36 @@ function ensure_sqlite_migrations(PDO $pdo): void
                 window_start INTEGER NOT NULL
             )'
         );
+        $pdo->exec(
+            "CREATE TABLE IF NOT EXISTS profile_change_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                requested_first_name TEXT NOT NULL DEFAULT '',
+                requested_middle_name TEXT NOT NULL DEFAULT '',
+                requested_last_name TEXT NOT NULL DEFAULT '',
+                requested_student_id TEXT NOT NULL DEFAULT '',
+                requested_program TEXT NOT NULL DEFAULT '',
+                reason TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','denied')),
+                review_note TEXT DEFAULT NULL,
+                reviewed_by INTEGER DEFAULT NULL REFERENCES users(id) ON DELETE SET NULL,
+                reviewed_at DATETIME DEFAULT NULL,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )"
+        );
+        $pdo->exec(
+            'CREATE TABLE IF NOT EXISTS ip_geo_cache (
+                ip_address TEXT PRIMARY KEY,
+                location TEXT NOT NULL,
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )'
+        );
 
         $pdo->exec('CREATE INDEX IF NOT EXISTS idx_users_secondary_email ON users (secondary_email)');
         $pdo->exec('CREATE INDEX IF NOT EXISTS idx_audit_user_created ON audit_logs (user_id, created_at)');
         $pdo->exec('CREATE INDEX IF NOT EXISTS idx_role_change_user ON role_change_logs (user_id, created_at)');
+        $pdo->exec('CREATE INDEX IF NOT EXISTS idx_profile_req_user_status ON profile_change_requests (user_id, status)');
+        $pdo->exec('CREATE INDEX IF NOT EXISTS idx_profile_req_status ON profile_change_requests (status, created_at)');
 
         // 5. Ensure email_verification_required setting exists
         $pdo->exec(
@@ -319,6 +345,42 @@ function ensure_mysql_migrations(PDO $pdo): void
                 PRIMARY KEY (`bucket_key`)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
         );
+        $pdo->exec(
+            "CREATE TABLE IF NOT EXISTS `profile_change_requests` (
+                `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+                `user_id` INT UNSIGNED NOT NULL,
+                `requested_first_name` VARCHAR(60) NOT NULL DEFAULT '',
+                `requested_middle_name` VARCHAR(60) NOT NULL DEFAULT '',
+                `requested_last_name` VARCHAR(60) NOT NULL DEFAULT '',
+                `requested_student_id` VARCHAR(40) NOT NULL DEFAULT '',
+                `requested_program` VARCHAR(20) NOT NULL DEFAULT '',
+                `reason` VARCHAR(500) NOT NULL,
+                `status` ENUM('pending','approved','denied') NOT NULL DEFAULT 'pending',
+                `review_note` VARCHAR(500) NULL DEFAULT NULL,
+                `reviewed_by` INT UNSIGNED NULL DEFAULT NULL,
+                `reviewed_at` DATETIME NULL DEFAULT NULL,
+                `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (`id`),
+                KEY `idx_profile_req_user_status` (`user_id`, `status`),
+                KEY `idx_profile_req_status` (`status`, `created_at`),
+                CONSTRAINT `fk_profile_req_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE,
+                CONSTRAINT `fk_profile_req_reviewer` FOREIGN KEY (`reviewed_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+        );
+        $pdo->exec(
+            'CREATE TABLE IF NOT EXISTS `ip_geo_cache` (
+                `ip_address` VARCHAR(45) NOT NULL,
+                `location` VARCHAR(120) NOT NULL,
+                `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (`ip_address`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
+        );
+        // Widen studies.authors to VARCHAR(500) for multi-author capstone teams
+        try {
+            $pdo->exec("ALTER TABLE `studies` MODIFY COLUMN `authors` VARCHAR(500) NOT NULL");
+        } catch (Throwable $ignore) {
+            // Already widened or unsupported
+        }
 
         // Ensure email_verification_required toggle exists in system_settings
         $pdo->exec(

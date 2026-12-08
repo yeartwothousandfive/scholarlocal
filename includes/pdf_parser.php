@@ -5,7 +5,7 @@ declare(strict_types=1);
  * Automated Full-Document PDF text extraction, Tesseract OCR preprocessing, and academic metadata parser.
  *
  * Pipeline priority:
- *  1. Python extractor (`algo/pdf_ocr_extract.py`) with pypdf/pdfplumber/pdftotext + Tesseract OCR (pytesseract + OpenCV)
+ *  1. Python extractor (`algo/pdf_ocr_extract.py`) with fast pdftotext / pypdf / pdfplumber + parallel Tesseract OCR
  *  2. CLI `pdftotext` + `pdftoppm` & `tesseract` OCR fallback
  *  3. Pure-PHP FlateDecode stream parser fallback (for restricted shared hosting without shell_exec)
  */
@@ -42,6 +42,125 @@ function pdf_shell_exec_available(): bool
 }
 
 /**
+ * Intelligently splits an author string into individual author names,
+ * preserving "Surname, First M." pairs while separating distinct authors.
+ *
+ * @return string[]
+ */
+function pdf_split_authors_string(string $raw): array
+{
+    $text = trim($raw);
+    if ($text === '') {
+        return [];
+    }
+
+    $text = preg_replace('/\s*[;|•]\s*/u', "\n", $text) ?? $text;
+    $text = preg_replace('/\s+(?:and|&)\s+/iu', "\n", $text) ?? $text;
+
+    $chunks = [];
+    foreach (preg_split('/\r?\n/', $text) ?: [] as $line) {
+        $line = trim($line);
+        if ($line === '') {
+            continue;
+        }
+        $commaParts = array_values(array_filter(array_map('trim', explode(',', $line)), static fn(string $p): bool => $p !== ''));
+        $n = count($commaParts);
+        if ($n >= 2) {
+            $looksLikeSurname = static function (string $part): bool {
+                if (str_contains($part, '.')) {
+                    return false;
+                }
+                $w = preg_split('/\s+/', trim($part)) ?: [];
+                $wc = count($w);
+                if ($wc === 1) {
+                    return true;
+                }
+                if (($wc === 2 || $wc === 3) && preg_match('/^(?:de|del|dela|san|sta\.?|la|las|los|van|von|mac|mc)$/i', $w[0])) {
+                    return true;
+                }
+                return false;
+            };
+
+            $isPairs = ($n % 2 === 0);
+            if ($isPairs) {
+                for ($i = 0; $i < $n; $i += 2) {
+                    if (!$looksLikeSurname($commaParts[$i])) {
+                        $isPairs = false;
+                        break;
+                    }
+                }
+            }
+            if ($isPairs) {
+                for ($i = 0; $i < $n; $i += 2) {
+                    $chunks[] = $commaParts[$i] . ', ' . $commaParts[$i + 1];
+                }
+            } elseif ($n === 2 && $looksLikeSurname($commaParts[0])) {
+                $chunks[] = $commaParts[0] . ', ' . $commaParts[1];
+            } else {
+                foreach ($commaParts as $cp) {
+                    $chunks[] = $cp;
+                }
+            }
+        } else {
+            $chunks[] = $line;
+        }
+    }
+
+    $result = [];
+    $seen = [];
+    foreach ($chunks as $ch) {
+        $clean = trim(preg_replace('/^\s*(?:\d+[\.\)\-]|[\-\*])\s*/', '', $ch) ?? '');
+        $clean = trim(preg_replace('/\s+/', ' ', $clean) ?? '', " ,;:-*");
+        if ($clean === '' || mb_strlen($clean) < 2) {
+            continue;
+        }
+        $key = mb_strtolower($clean, 'UTF-8');
+        if (!isset($seen[$key])) {
+            $seen[$key] = true;
+            $result[] = $clean;
+        }
+    }
+
+    return array_slice($result, 0, 12);
+}
+
+/**
+ * Checks whether a text block looks like Table of Contents, List of Figures/Tables,
+ * or non-abstract front-matter noise.
+ */
+function pdf_is_toc_or_frontmatter_noise(string $block): bool
+{
+    $trimmed = trim($block);
+    if (mb_strlen($trimmed) < 60) {
+        return true;
+    }
+    $sample = mb_substr($trimmed, 0, 600);
+    if (preg_match('/\b(?:table\s+of\s+contents|list\s+of\s+figures|list\s+of\s+tables|list\s+of\s+appendices|list\s+of\s+abbreviations|approval\s+sheet|certificate\s+of\s+originality|dedication|acknowledgments?|curriculum\s+vitae|in\s+partial\s+fulfillment\s+of\s+the\s+requirements)\b/i', $sample)) {
+        return true;
+    }
+    if (preg_match('/\.{4,}|(?:\.\s){4,}/', $trimmed)) {
+        return true;
+    }
+    $lines = array_values(array_filter(array_map('trim', explode("\n", $trimmed)), static fn(string $l): bool => $l !== ''));
+    if (count($lines) >= 3) {
+        $pageNumLines = 0;
+        $figLines = 0;
+        foreach ($lines as $ln) {
+            if (mb_strlen($ln) < 110 && preg_match('/(?:\s+\d{1,4}|\s+[ivxlcdm]{1,6})$/i', $ln)) {
+                $pageNumLines++;
+            }
+            if (preg_match('/^(?:Figure|Fig\.|Table|Appendix)\s+\d+/i', $ln)) {
+                $figLines++;
+            }
+        }
+        if (($pageNumLines / count($lines)) >= 0.35 || $figLines >= 2) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
  * Pure-PHP / regex academic metadata parser used as fallback when Python is unavailable.
  */
 function parse_academic_metadata(string $text): array
@@ -50,11 +169,13 @@ function parse_academic_metadata(string $text): array
     $lines = array_values(array_filter(array_map('trim', explode("\n", $clean)), static fn(string $l): bool => $l !== ''));
 
     $title = '';
-    $authors = '';
+    $authorsRaw = '';
+    $authorsList = [];
     $year = null;
     $program = '';
     $keywords = '';
     $abstract = '';
+    $abstractSource = '';
 
     $programMap = [
         'DCvET' => ['civil engineering technology', 'dcvet'],
@@ -67,12 +188,13 @@ function parse_academic_metadata(string $text): array
         'DIT'   => ['diploma in information technology', 'information technology', 'dit'],
     ];
 
-    foreach (array_slice($lines, 0, 40) as $ln) {
+    foreach (array_slice($lines, 0, 45) as $ln) {
         if ($title === '' && preg_match('/^(?:Title|Study Title|Project Title)\s*[:\-]\s*(.+)$/i', $ln, $m)) {
             $title = trim($m[1]);
         }
-        if ($authors === '' && preg_match('/^(?:Authors?|Researchers?|Submitted\s+by|Presented\s+by)\s*[:\-]\s*(.+)$/i', $ln, $m)) {
-            $authors = trim($m[1]);
+        if ($authorsRaw === '' && preg_match('/^(?:Authors?|Researchers?|Proponents?|Submitted\s+by|Presented\s+by|Prepared\s+by)\s*[:\-]\s*(.+)$/i', $ln, $m)) {
+            $authorsRaw = trim($m[1]);
+            $authorsList = pdf_split_authors_string($authorsRaw);
         }
         if ($program === '' && preg_match('/^(?:Program|Course|Diploma\s+Program)\s*[:\-]\s*(.+)$/i', $ln, $m)) {
             $val = strtolower(trim($m[1]));
@@ -100,19 +222,19 @@ function parse_academic_metadata(string $text): array
     if ($title === '') {
         $boilerplate = '/^(?:republic of the philippines|polytechnic university of the philippines|office of the|institute of technology|department|a (?:capstone|thesis|research)|presented to|submitted to|in partial fulfillment|manila|sta\.?\s*mesa|program\s*:|authors?\s*:|year\s*:)/i';
         $titleLines = [];
-        foreach (array_slice($lines, 0, 20) as $ln) {
+        foreach (array_slice($lines, 0, 22) as $ln) {
             if (preg_match($boilerplate, $ln)) {
                 if (!empty($titleLines)) {
                     break;
                 }
                 continue;
             }
-            if (preg_match('/^(?:by|presented by|submitted by)\b/i', $ln)) {
+            if (preg_match('/^(?:by|presented by|submitted by|prepared by|researchers?|proponents?)\b/i', $ln)) {
                 break;
             }
             if (mb_strlen($ln) >= 6) {
                 $titleLines[] = $ln;
-                if (mb_strlen(implode(' ', $titleLines)) > 160 || count($titleLines) >= 3) {
+                if (mb_strlen(implode(' ', $titleLines)) > 170 || count($titleLines) >= 3) {
                     break;
                 }
             }
@@ -122,8 +244,24 @@ function parse_academic_metadata(string $text): array
         }
     }
 
+    if (empty($authorsList)) {
+        $headText = implode("\n", array_slice($lines, 0, 55));
+        if (preg_match('/(?:Presented\s+by|Submitted\s+by|Prepared\s+by|Researchers?|Proponents?|By)\s*:?\s*\n+(.+?)(?:\n\s*\n|\n\s*(?:Diploma|Bachelor|Polytechnic|Institute|Adviser|Advisor|October|November|December|January|February|March|April|May|June|July|August|September|20\d{2}|19\d{2}|ABSTRACT|CHAPTER)\b|$)/is', $headText, $bm)) {
+            $authorsList = pdf_split_authors_string($bm[1]);
+        }
+    }
+
+    $hasCommaInAuthor = false;
+    foreach ($authorsList as $a) {
+        if (str_contains($a, ',')) {
+            $hasCommaInAuthor = true;
+            break;
+        }
+    }
+    $authors = !empty($authorsList) ? implode($hasCommaInAuthor ? '; ' : ', ', $authorsList) : $authorsRaw;
+
     if ($program === '') {
-        $early = strtolower(mb_substr($clean, 0, 6000));
+        $early = strtolower(mb_substr($clean, 0, 7000));
         foreach ($programMap as $code => $aliases) {
             if (preg_match('/\b' . preg_quote(strtolower($code), '/') . '\b/', $early)) {
                 $program = $code;
@@ -138,15 +276,37 @@ function parse_academic_metadata(string $text): array
         }
     }
 
-    if ($year === null && preg_match_all('/\b(20[0-3]\d|199\d)\b/', mb_substr($clean, 0, 6000), $ym)) {
+    if ($year === null && preg_match_all('/\b(20[0-3]\d|199\d)\b/', mb_substr($clean, 0, 7000), $ym)) {
         $years = array_filter(array_map('intval', $ym[1]), static fn(int $y): bool => $y >= 1995 && $y <= 2035);
         if (!empty($years)) {
             $year = max($years);
         }
     }
 
-    if (preg_match('/(?:^|\n)\s*ABSTRACT\s*[:\-]?\s*\n+(.+?)(?=\n\s*(?:Keywords?|Index\s+Terms?|CHAPTER\s+[1I]|INTRODUCTION|TABLE\s+OF\s+CONTENTS|ACKNOWLEDGMENT)\b|$)/is', $clean, $am)) {
-        $abstract = trim(preg_replace('/\s+/', ' ', $am[1]) ?? '');
+    // Intelligent Abstract -> Summary -> Background of the Study -> Introduction -> Rationale
+    $stopBoundary = '(?=\n\s*(?:Keywords?|Index\s+Terms?|CHAPTER\s+[12I]{1,2}\b|TABLE\s+OF\s+CONTENTS|LIST\s+OF\s+(?:FIGURES|TABLES|APPENDICES|ABBREVIATIONS)|ACKNOWLEDGMENT|DEDICATION|APPROVAL\s+SHEET|STATEMENT\s+OF\s+THE\s+PROBLEM|OBJECTIVES\s+OF\s+THE\s+STUDY|SIGNIFICANCE\s+OF\s+THE\s+STUDY|SCOPE\s+AND\s+(?:LIMITATION|DELIMITATION)|METHODOLOGY|REFERENCES|BIBLIOGRAPHY)\b|$)';
+    $sectionCandidates = [
+        'abstract'     => '/(?:^|\n)\s*ABSTRACT\s*[:\-]?\s*\n+(.+?)' . $stopBoundary . '/is',
+        'summary'      => '/(?:^|\n)\s*(?:EXECUTIVE\s+SUMMARY|PROJECT\s+SUMMARY|STUDY\s+SUMMARY)\s*[:\-]?\s*\n+(.+?)' . $stopBoundary . '/is',
+        'background'   => '/(?:^|\n)\s*(?:(?:\d+(?:\.\d+)?\s+)?BACKGROUND\s+OF\s+THE\s+STUDY|PROJECT\s+BACKGROUND|CONTEXT\s+AND\s+RATIONALE|PROJECT\s+CONTEXT)\s*[:\-]?\s*\n+(.+?)' . $stopBoundary . '/is',
+        'introduction' => '/(?:^|\n)\s*(?:(?:\d+(?:\.\d+)?\s+)?INTRODUCTION)\s*[:\-]?\s*\n+(.+?)' . $stopBoundary . '/is',
+        'rationale'    => '/(?:^|\n)\s*(?:(?:\d+(?:\.\d+)?\s+)?(?:RATIONALE|OVERVIEW\s+OF\s+THE\s+STUDY|PROJECT\s+OVERVIEW|STATEMENT\s+OF\s+THE\s+PROBLEM))\s*[:\-]?\s*\n+(.+?)' . $stopBoundary . '/is',
+    ];
+
+    foreach ($sectionCandidates as $srcKey => $pattern) {
+        if (preg_match_all($pattern, $clean, $matches)) {
+            foreach ($matches[1] as $rawBlock) {
+                if (pdf_is_toc_or_frontmatter_noise($rawBlock)) {
+                    continue;
+                }
+                $cand = trim(preg_replace('/\s+/', ' ', $rawBlock) ?? '');
+                if (mb_strlen($cand) >= 90) {
+                    $abstract = $cand;
+                    $abstractSource = $srcKey;
+                    break 2;
+                }
+            }
+        }
     }
 
     if ($keywords === '' && preg_match('/(?:Keywords?|Index\s+Terms?)\s*[:\-]\s*([^\n]+)/i', $clean, $km)) {
@@ -157,7 +317,7 @@ function parse_academic_metadata(string $text): array
     if ($title === '') {
         $missing[] = 'title';
     }
-    if ($authors === '') {
+    if (empty($authorsList) && $authors === '') {
         $missing[] = 'authors';
     }
     if ($abstract === '') {
@@ -171,13 +331,15 @@ function parse_academic_metadata(string $text): array
     }
 
     return [
-        'title'          => mb_substr($title, 0, 255),
-        'authors'        => mb_substr($authors, 0, 255),
-        'year'           => $year,
-        'program'        => $program,
-        'keywords'       => mb_substr($keywords, 0, 500),
-        'abstract'       => mb_substr($abstract, 0, 2500),
-        'missing_fields' => $missing,
+        'title'           => mb_substr($title, 0, 255),
+        'authors'         => mb_substr($authors, 0, 500),
+        'authors_list'    => $authorsList,
+        'year'            => $year,
+        'program'         => $program,
+        'keywords'        => mb_substr($keywords, 0, 500),
+        'abstract'        => mb_substr($abstract, 0, 2500),
+        'abstract_source' => $abstractSource,
+        'missing_fields'  => $missing,
     ];
 }
 
@@ -241,7 +403,7 @@ function pdf_extract_cli_ocr(string $filePath, ?int $maxPages = null): string
     }
 
     $prefix = $tmpDir . '/page';
-    @shell_exec(escapeshellarg($pdftoppm) . ' -png -r 180 -f 1 -l ' . $maxPages . ' ' . escapeshellarg($filePath) . ' ' . escapeshellarg($prefix) . ' 2>/dev/null');
+    @shell_exec(escapeshellarg($pdftoppm) . ' -png -r 160 -f 1 -l ' . $maxPages . ' ' . escapeshellarg($filePath) . ' ' . escapeshellarg($prefix) . ' 2>/dev/null');
 
     $pages = glob($tmpDir . '/page-*.png') ?: [];
     sort($pages);
@@ -275,7 +437,7 @@ function extract_pdf_with_metadata(string $filePath): array
         ];
     }
 
-    // 1. Primary: Python digital (ALL pages) + Tesseract OCR + OpenCV preprocessing pipeline
+    // 1. Primary: Python digital (pdftotext first -> pypdf -> pdfplumber) + parallel Tesseract OCR
     if (pdf_shell_exec_available()) {
         $python = trim((string) @shell_exec('command -v python3 2>/dev/null'));
         $script = dirname(__DIR__) . '/algo/pdf_ocr_extract.py';

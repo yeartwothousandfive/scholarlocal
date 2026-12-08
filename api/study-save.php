@@ -5,6 +5,8 @@ require_once dirname(__DIR__) . '/includes/auth.php';
 require_once dirname(__DIR__) . '/includes/pdf_parser.php';
 require_once dirname(__DIR__) . '/includes/tfidf.php';
 
+@set_time_limit(300);
+
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     http_response_code(405);
     exit('Method Not Allowed');
@@ -39,16 +41,52 @@ function is_valid_pdf_upload(string $tmpPath): bool
     return true;
 }
 
+/**
+ * Formats an array or string of author names cleanly for database storage.
+ */
+function format_submitted_authors(mixed $rawAuthors): string
+{
+    if (is_array($rawAuthors)) {
+        $cleanList = [];
+        $seen = [];
+        foreach ($rawAuthors as $entry) {
+            $name = trim(preg_replace('/\s+/', ' ', (string) $entry) ?? '');
+            if ($name === '') {
+                continue;
+            }
+            $key = mb_strtolower($name, 'UTF-8');
+            if (!isset($seen[$key])) {
+                $seen[$key] = true;
+                $cleanList[] = $name;
+            }
+        }
+        if (empty($cleanList)) {
+            return '';
+        }
+        $hasComma = false;
+        foreach ($cleanList as $n) {
+            if (str_contains($n, ',')) {
+                $hasComma = true;
+                break;
+            }
+        }
+        return implode($hasComma ? '; ' : ', ', $cleanList);
+    }
+
+    return trim((string) $rawAuthors);
+}
+
 $pdo = get_db();
 $studyId = (int) ($_POST['study_id'] ?? 0);
 $title = trim((string) ($_POST['title'] ?? ''));
-$authors = trim((string) ($_POST['authors'] ?? ''));
+$authors = format_submitted_authors($_POST['authors'] ?? '');
 $yearRaw = trim((string) ($_POST['year'] ?? ''));
 $year = $yearRaw !== '' ? (int) $yearRaw : (int) date('Y');
 $program = (string) ($_POST['program'] ?? '');
 $abstract = trim((string) ($_POST['abstract'] ?? ''));
 $keywords = trim((string) ($_POST['keywords'] ?? ''));
 $requestedStatus = (string) ($_POST['review_status'] ?? '');
+$extractToken = preg_replace('/[^a-f0-9]/', '', strtolower((string) ($_POST['extract_token'] ?? ''))) ?? '';
 
 $existing = null;
 if ($studyId > 0) {
@@ -92,8 +130,37 @@ if (isset($_FILES['pdf_file']) && (int) ($_FILES['pdf_file']['error'] ?? UPLOAD_
         exit;
     }
 
-    // Run automated full-document digital + Tesseract OCR extraction & metadata parsing
-    $parsed = extract_pdf_with_metadata($_FILES['pdf_file']['tmp_name']);
+    // Reuse cached extraction from api/extract-pdf.php if SHA-256 matches (avoids double extraction/OCR)
+    $parsed = null;
+    if (strlen($extractToken) === 32) {
+        $cachePath = sys_get_temp_dir() . '/sl_extract_' . $extractToken . '.json';
+        if (is_file($cachePath) && is_readable($cachePath)) {
+            $cachedRaw = @file_get_contents($cachePath);
+            $cached = is_string($cachedRaw) ? json_decode($cachedRaw, true) : null;
+            $sha256 = @hash_file('sha256', $_FILES['pdf_file']['tmp_name']) ?: '';
+            if (
+                is_array($cached)
+                && !empty($cached['sha256'])
+                && $sha256 !== ''
+                && hash_equals((string) $cached['sha256'], $sha256)
+                && (int) ($cached['user_id'] ?? 0) === (int) $admin['id']
+            ) {
+                $parsed = [
+                    'ok'                => true,
+                    'extraction_method' => (string) ($cached['extraction_method'] ?? 'digital'),
+                    'text'              => (string) ($cached['text'] ?? ''),
+                    'metadata'          => is_array($cached['metadata'] ?? null) ? $cached['metadata'] : [],
+                ];
+            }
+            @unlink($cachePath);
+        }
+    }
+
+    if ($parsed === null) {
+        // Run automated full-document digital + Tesseract OCR extraction & metadata parsing
+        $parsed = extract_pdf_with_metadata($_FILES['pdf_file']['tmp_name']);
+    }
+
     $extractedText = trim(preg_replace('/\s+/', ' ', (string) ($parsed['text'] ?? '')) ?? '');
     $maxChars = defined('MAX_EXTRACTED_TEXT_CHARS') ? (int) MAX_EXTRACTED_TEXT_CHARS : 2000000;
     $extractedText = mb_substr($extractedText, 0, $maxChars, 'UTF-8');
@@ -127,7 +194,7 @@ if (!in_array($extractionMethod, ['digital', 'ocr', 'manual', 'none'], true)) {
 }
 
 $title = mb_substr($title, 0, 255);
-$authors = mb_substr($authors, 0, 255);
+$authors = mb_substr($authors, 0, 500);
 $keywords = mb_substr($keywords, 0, 500);
 
 if ($program === '') {
@@ -204,7 +271,11 @@ if ($existing) {
         'extracted_text' => $extractedText,
         'review_status'  => $reviewStatus,
     ];
-    tfidf_index_study($pdo, $savedRow);
+    try {
+        tfidf_index_study($pdo, $savedRow);
+    } catch (Throwable $ex) {
+        error_log('[ScholarLocal Index Error] Study #' . $studyId . ': ' . $ex->getMessage());
+    }
     log_audit((int) $admin['id'], 'STUDY_UPDATED', 'study', $studyId, "Updated {$title} (method={$extractionMethod})");
     header('Location: ' . url('admin/index.php?section=repository&notice=study_updated'));
     exit;
@@ -241,7 +312,11 @@ $savedRow = [
     'extracted_text' => $extractedText,
     'review_status'  => $reviewStatus,
 ];
-tfidf_index_study($pdo, $savedRow);
+try {
+    tfidf_index_study($pdo, $savedRow);
+} catch (Throwable $ex) {
+    error_log('[ScholarLocal Index Error] Study #' . $newId . ': ' . $ex->getMessage());
+}
 log_audit((int) $admin['id'], 'STUDY_CREATED', 'study', $newId, "Published {$title} ({$reviewStatus}, method={$extractionMethod})");
 
 header('Location: ' . url('admin/index.php?section=repository&notice=saved'));

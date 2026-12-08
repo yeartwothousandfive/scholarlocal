@@ -112,6 +112,28 @@ CREATE TABLE IF NOT EXISTS rate_limits (
   hits INTEGER NOT NULL DEFAULT 0,
   window_start INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS profile_change_requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  requested_first_name TEXT NOT NULL DEFAULT '',
+  requested_middle_name TEXT NOT NULL DEFAULT '',
+  requested_last_name TEXT NOT NULL DEFAULT '',
+  requested_student_id TEXT NOT NULL DEFAULT '',
+  requested_program TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','denied')),
+  review_note TEXT DEFAULT NULL,
+  reviewed_by INTEGER DEFAULT NULL REFERENCES users(id) ON DELETE SET NULL,
+  reviewed_at DATETIME DEFAULT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS ip_geo_cache (
+  ip_address TEXT PRIMARY KEY,
+  location TEXT NOT NULL,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 
 -- Indexes matching MySQL schema
 CREATE INDEX IF NOT EXISTS idx_users_secondary_email ON users (secondary_email);
@@ -122,6 +144,8 @@ CREATE INDEX IF NOT EXISTS idx_requests_status ON download_requests (status);
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs (created_at);
 CREATE INDEX IF NOT EXISTS idx_audit_user_created ON audit_logs (user_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_role_change_user ON role_change_logs (user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_profile_req_user_status ON profile_change_requests (user_id, status);
+CREATE INDEX IF NOT EXISTS idx_profile_req_status ON profile_change_requests (status, created_at);
 
 -- Keep updated_at in sync on UPDATE (parity with MySQL ON UPDATE CURRENT_TIMESTAMP)
 CREATE TRIGGER IF NOT EXISTS trg_studies_updated_at

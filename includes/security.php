@@ -16,12 +16,16 @@ function scholarlocal_is_https(): bool
 
 /**
  * Resolves the real client IP safely behind Render / Cloudflare reverse proxies.
+ * Prefers the first valid public IP so geolocation resolves accurately behind proxies.
  */
 function scholarlocal_client_ip(): string
 {
     $candidates = [];
     if (!empty($_SERVER['HTTP_CF_CONNECTING_IP'])) {
         $candidates[] = trim((string) $_SERVER['HTTP_CF_CONNECTING_IP']);
+    }
+    if (!empty($_SERVER['HTTP_TRUE_CLIENT_IP'])) {
+        $candidates[] = trim((string) $_SERVER['HTTP_TRUE_CLIENT_IP']);
     }
     if (!empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
         foreach (explode(',', (string) $_SERVER['HTTP_X_FORWARDED_FOR']) as $part) {
@@ -31,10 +35,21 @@ function scholarlocal_client_ip(): string
             }
         }
     }
+    if (!empty($_SERVER['HTTP_X_REAL_IP'])) {
+        $candidates[] = trim((string) $_SERVER['HTTP_X_REAL_IP']);
+    }
     if (!empty($_SERVER['REMOTE_ADDR'])) {
         $candidates[] = trim((string) $_SERVER['REMOTE_ADDR']);
     }
 
+    // First pass: prefer a valid public (non-private, non-reserved) IP
+    foreach ($candidates as $ip) {
+        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false) {
+            return substr($ip, 0, 45);
+        }
+    }
+
+    // Second pass: accept any valid IP (e.g. localhost or private LAN)
     foreach ($candidates as $ip) {
         if (filter_var($ip, FILTER_VALIDATE_IP) !== false) {
             return substr($ip, 0, 45);

@@ -17,6 +17,19 @@ if (!in_array($activeTab, ['settings', 'requests'], true)) {
     $activeTab = 'settings';
 }
 
+if (isset($_GET['profile_req'])) {
+    $prMap = [
+        'submitted' => ['Your profile correction request has been submitted for Super Admin review.', 'success'],
+        'exists'    => ['You already have a pending profile correction request awaiting Super Admin review.', 'error'],
+        'unchanged' => ['No changes were detected compared to your current profile details.', 'error'],
+        'id_taken'  => ['That Student/Employee ID is already assigned to another account.', 'error'],
+        'invalid'   => ['Please complete all required profile fields and provide a reason (at least 8 characters).', 'error'],
+    ];
+    if (isset($prMap[(string) $_GET['profile_req']])) {
+        [$settingsMessage, $settingsMessageType] = $prMap[(string) $_GET['profile_req']];
+    }
+}
+
 // Fetch full user row for OTP metadata & password verification
 $uStmt = $pdo->prepare('SELECT * FROM users WHERE id = ? LIMIT 1');
 $uStmt->execute([(int) $user['id']]);
@@ -191,6 +204,19 @@ $stmt = $pdo->prepare(
 $stmt->execute([(int) $user['id']]);
 $myRequests = $stmt->fetchAll();
 
+$prStmt = $pdo->prepare(
+    'SELECT * FROM profile_change_requests WHERE user_id = ? ORDER BY id DESC LIMIT 10'
+);
+$prStmt->execute([(int) $user['id']]);
+$myProfileRequests = $prStmt->fetchAll();
+$hasPendingProfileReq = false;
+foreach ($myProfileRequests as $prRow) {
+    if (($prRow['status'] ?? '') === 'pending') {
+        $hasPendingProfileReq = true;
+        break;
+    }
+}
+
 $pendingCount = 0;
 $approvedCount = 0;
 $deniedCount = 0;
@@ -276,6 +302,99 @@ require __DIR__ . '/includes/header.php';
             <?php endif; ?>
 
             <?php if ($activeTab === 'settings'): ?>
+                <!-- Request Profile / Name Correction Card -->
+                <section class="account-requests-panel" style="margin-bottom:22px;">
+                    <div class="panel-heading">
+                        <div>
+                            <p class="eyebrow maroon">PROFILE CORRECTION</p>
+                            <h2>Request name or profile details update</h2>
+                        </div>
+                        <?php if ($hasPendingProfileReq): ?>
+                            <span class="status pending">Request pending</span>
+                        <?php endif; ?>
+                    </div>
+                    <p class="settings-help-copy">
+                        Need to correct a misspelled name, Student/Employee ID, or Diploma Program? Submit a request below and the <strong>Super Administrator</strong> will review and update your official profile record.
+                    </p>
+
+                    <form class="admin-form-grid" method="post" action="<?= e(url('api/profile-change-request.php')) ?>">
+                        <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
+                        <input type="hidden" name="action" value="create">
+                        <label>
+                            First Name
+                            <input name="requested_first_name" type="text" maxlength="60" required value="<?= e((string) ($fullUser['first_name'] ?? '')) ?>" placeholder="First name">
+                        </label>
+                        <label>
+                            Middle Name (optional)
+                            <input name="requested_middle_name" type="text" maxlength="60" value="<?= e((string) ($fullUser['middle_name'] ?? '')) ?>" placeholder="Middle name">
+                        </label>
+                        <label>
+                            Last Name
+                            <input name="requested_last_name" type="text" maxlength="60" required value="<?= e((string) ($fullUser['last_name'] ?? '')) ?>" placeholder="Last name">
+                        </label>
+                        <label>
+                            Student / Employee ID
+                            <input name="requested_student_id" type="text" maxlength="40" required value="<?= e((string) ($fullUser['student_id'] ?? '')) ?>" placeholder="2024-00000-MN-0">
+                        </label>
+                        <label class="full">
+                            Diploma Program / Unit
+                            <select name="requested_program" required>
+                                <?php if (($fullUser['program'] ?? '') === 'STAFF' || is_admin($fullUser)): ?>
+                                    <option value="STAFF" <?= (($fullUser['program'] ?? '') === 'STAFF') ? 'selected' : '' ?>>Library / Repository Office</option>
+                                <?php endif; ?>
+                                <?php foreach (ITECH_PROGRAMS as $code => $label): ?>
+                                    <option value="<?= e($code) ?>" <?= (($fullUser['program'] ?? '') === $code) ? 'selected' : '' ?>><?= e($label) ?></option>
+                                <?php endforeach; ?>
+                            </select>
+                        </label>
+                        <label class="full">
+                            Reason for Correction (required)
+                            <textarea name="reason" minlength="8" maxlength="500" required placeholder="e.g., Typo in last name during registration; official PUP registration card shows..."></textarea>
+                        </label>
+                        <div class="full">
+                            <button class="save-settings" type="submit" <?= $hasPendingProfileReq ? 'disabled' : '' ?> data-loading-label="Submitting request...">
+                                <?= $hasPendingProfileReq ? 'Correction Request Pending Review' : 'Submit Profile Correction Request' ?>
+                            </button>
+                        </div>
+                    </form>
+
+                    <?php if (!empty($myProfileRequests)): ?>
+                        <div style="margin-top:20px;">
+                            <h3 class="subpanel-title">My profile correction requests</h3>
+                            <div class="admin-table-wrap">
+                                <table>
+                                    <thead>
+                                        <tr>
+                                            <th>Requested Details</th>
+                                            <th>Reason &amp; Note</th>
+                                            <th>Submitted</th>
+                                            <th>Status</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        <?php foreach ($myProfileRequests as $pr): ?>
+                                            <tr>
+                                                <td>
+                                                    <strong><?= e(format_full_name((string) $pr['requested_first_name'], (string) $pr['requested_middle_name'], (string) $pr['requested_last_name'])) ?></strong>
+                                                    <small><?= e((string) $pr['requested_student_id']) ?> &middot; <?= e((string) $pr['requested_program']) ?></small>
+                                                </td>
+                                                <td>
+                                                    <?= e((string) $pr['reason']) ?>
+                                                    <?php if (!empty($pr['review_note'])): ?>
+                                                        <small>Super Admin note: <?= e((string) $pr['review_note']) ?></small>
+                                                    <?php endif; ?>
+                                                </td>
+                                                <td><?= e(date('M j, Y', strtotime((string) $pr['created_at']))) ?></td>
+                                                <td><span class="status <?= e((string) $pr['status']) ?>"><?= e((string) $pr['status']) ?></span></td>
+                                            </tr>
+                                        <?php endforeach; ?>
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    <?php endif; ?>
+                </section>
+
                 <!-- Secondary Recovery Email Card -->
                 <section class="account-requests-panel" style="margin-bottom:22px;">
                     <div class="panel-heading">

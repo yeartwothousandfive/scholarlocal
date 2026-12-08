@@ -42,6 +42,9 @@ if (isset($_GET['notice'])) {
         'role_reason_needed' => ['Please provide a reason (at least 5 characters) when changing a user’s role.', 'error'],
         'role_unchanged'     => ['The selected role is the same as the user’s current role.', 'error'],
         'user_updated'       => ['User account status updated.', 'info'],
+        'profile_updated'    => ['User profile details updated and logged in the audit trail.', 'info'],
+        'profile_conflict'   => ['Cannot update profile: that institutional email or Student/Employee ID is already used by another account.', 'error'],
+        'profile_invalid'    => ['Please complete all required profile fields with a valid PUP institutional email.', 'error'],
         'action_denied'      => ['You cannot perform this action on your own account or another Super Admin.', 'error'],
         'delete_failed'      => ['Could not delete the user account due to a database error. Please try again.', 'error'],
         'csrf_invalid'       => ['Your session expired. Please try again.', 'error'],
@@ -59,6 +62,54 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 
     $postAction = (string) ($_POST['action'] ?? '');
+
+    if ($postAction === 'edit_profile') {
+        $newFirst = trim((string) ($_POST['first_name'] ?? ''));
+        $newMiddle = trim((string) ($_POST['middle_name'] ?? ''));
+        $newLast = trim((string) ($_POST['last_name'] ?? ''));
+        $newStudentId = strtoupper(trim((string) ($_POST['student_id'] ?? '')));
+        $newProgram = trim((string) ($_POST['program'] ?? ''));
+        $newEmail = strtolower(trim((string) ($_POST['email'] ?? '')));
+        $editReason = mb_substr(trim((string) ($_POST['edit_reason'] ?? '')), 0, 300);
+
+        $allowedPrograms = array_merge(array_keys(ITECH_PROGRAMS), ['STAFF']);
+
+        if (
+            mb_strlen($newFirst) < 2 || mb_strlen($newFirst) > 60
+            || mb_strlen($newMiddle) > 60
+            || mb_strlen($newLast) < 2 || mb_strlen($newLast) > 60
+            || mb_strlen($newStudentId) < 4 || mb_strlen($newStudentId) > 40
+            || !in_array($newProgram, $allowedPrograms, true)
+            || !is_valid_pup_email($newEmail) || strlen($newEmail) > 160
+        ) {
+            header('Location: ' . url('admin/user-activity.php?id=' . $targetUserId . '&notice=profile_invalid'));
+            exit;
+        }
+
+        $dup = $pdo->prepare('SELECT id FROM users WHERE (email = ? OR student_id = ?) AND id != ? LIMIT 1');
+        $dup->execute([$newEmail, $newStudentId, $targetUserId]);
+        if ($dup->fetch()) {
+            header('Location: ' . url('admin/user-activity.php?id=' . $targetUserId . '&notice=profile_conflict'));
+            exit;
+        }
+
+        $newFull = format_full_name($newFirst, $newMiddle, $newLast);
+        $pdo->prepare(
+            'UPDATE users SET first_name = ?, middle_name = ?, last_name = ?, full_name = ?, student_id = ?, program = ?, email = ? WHERE id = ?'
+        )->execute([$newFirst, $newMiddle, $newLast, $newFull, $newStudentId, $newProgram, $newEmail, $targetUserId]);
+
+        $changesSummary = sprintf(
+            'Updated profile: %s (%s, %s, %s)%s',
+            $newFull,
+            $newStudentId,
+            $newProgram,
+            $newEmail,
+            $editReason !== '' ? ' | Reason: ' . $editReason : ''
+        );
+        log_audit((int) $admin['id'], 'USER_PROFILE_UPDATED', 'user', $targetUserId, $changesSummary);
+        header('Location: ' . url('admin/user-activity.php?id=' . $targetUserId . '&notice=profile_updated'));
+        exit;
+    }
 
     if ($postAction === 'change_role') {
         $newRole = (string) ($_POST['new_role'] ?? '');
@@ -146,6 +197,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         try {
             $pdo->prepare('DELETE FROM download_requests WHERE user_id = ?')->execute([$targetUserId]);
             $pdo->prepare('DELETE FROM role_change_logs WHERE user_id = ?')->execute([$targetUserId]);
+            $pdo->prepare('DELETE FROM profile_change_requests WHERE user_id = ?')->execute([$targetUserId]);
+            $pdo->prepare('UPDATE profile_change_requests SET reviewed_by = NULL WHERE reviewed_by = ?')->execute([$targetUserId]);
             $pdo->prepare('UPDATE studies SET created_by = NULL WHERE created_by = ?')->execute([$targetUserId]);
             $pdo->prepare('UPDATE download_requests SET reviewed_by = NULL WHERE reviewed_by = ?')->execute([$targetUserId]);
             $pdo->prepare('UPDATE audit_logs SET user_id = NULL WHERE user_id = ?')->execute([$targetUserId]);
@@ -190,6 +243,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 $pendingRequests = (int) $pdo->query("SELECT COUNT(*) FROM download_requests WHERE status = 'pending'")->fetchColumn();
 $activityLogs = fetch_user_activity_logs($pdo, $targetUserId, 120);
+scholarlocal_enrich_log_locations($pdo, $activityLogs, 5);
 $anomalyReport = analyze_user_unusual_activity($activityLogs);
 
 $rcStmt = $pdo->prepare(
@@ -273,7 +327,7 @@ $riskLabel = match ($riskLevel) {
                     <strong><?= e($admin['full_name']) ?></strong>
                     <small><?= e(role_label($admin['role'])) ?></small>
                 </span>
-                <div><?= e(strtoupper(substr($admin['full_name'], 0, 2))) ?></div>
+                <div><?= e(strtoupper(mb_substr($admin['full_name'], 0, 2, 'UTF-8'))) ?></div>
             </a>
         </header>
 
@@ -351,6 +405,61 @@ $riskLabel = match ($riskLevel) {
                     </ul>
                 <?php endif; ?>
             </div>
+        </section>
+
+        <!-- Super Admin Direct Profile Editor -->
+        <section class="admin-panel">
+            <div class="panel-heading">
+                <div>
+                    <p class="eyebrow maroon">PROFILE ADMINISTRATION</p>
+                    <h2>Edit user profile details</h2>
+                </div>
+            </div>
+            <p class="settings-help-copy">
+                Super Administrators can directly correct a user&rsquo;s name, Student/Employee ID, Diploma Program, or PUP institutional email. Every change is recorded in the audit trail.
+            </p>
+            <form class="admin-form-grid" method="post" action="<?= e(url('admin/user-activity.php?id=' . $targetUserId)) ?>">
+                <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
+                <input type="hidden" name="action" value="edit_profile">
+                <input type="hidden" name="user_id" value="<?= $targetUserId ?>">
+
+                <label>
+                    First Name
+                    <input name="first_name" type="text" maxlength="60" required value="<?= e((string) ($targetUser['first_name'] ?? '')) ?>">
+                </label>
+                <label>
+                    Middle Name (optional)
+                    <input name="middle_name" type="text" maxlength="60" value="<?= e((string) ($targetUser['middle_name'] ?? '')) ?>">
+                </label>
+                <label>
+                    Last Name
+                    <input name="last_name" type="text" maxlength="60" required value="<?= e((string) ($targetUser['last_name'] ?? '')) ?>">
+                </label>
+                <label>
+                    Student / Employee ID
+                    <input name="student_id" type="text" maxlength="40" required value="<?= e((string) ($targetUser['student_id'] ?? '')) ?>">
+                </label>
+                <label>
+                    Diploma Program / Unit
+                    <select name="program" required>
+                        <option value="STAFF" <?= (($targetUser['program'] ?? '') === 'STAFF') ? 'selected' : '' ?>>Library / Repository Office</option>
+                        <?php foreach (ITECH_PROGRAMS as $code => $label): ?>
+                            <option value="<?= e($code) ?>" <?= (($targetUser['program'] ?? '') === $code) ? 'selected' : '' ?>><?= e($label) ?></option>
+                        <?php endforeach; ?>
+                    </select>
+                </label>
+                <label>
+                    PUP Institutional Email
+                    <input name="email" type="email" maxlength="160" required value="<?= e((string) ($targetUser['email'] ?? '')) ?>">
+                </label>
+                <label class="full">
+                    Reason / Note (optional)
+                    <input name="edit_reason" type="text" maxlength="300" placeholder="e.g., Corrected spelling per student correction request">
+                </label>
+                <div class="full">
+                    <button class="save-settings" type="submit" data-loading-label="Saving profile changes...">Save Profile Changes</button>
+                </div>
+            </form>
         </section>
 
         <!-- Consolidated Account Actions (Role Change with Reason, Suspend/Activate, Delete) -->
@@ -459,6 +568,10 @@ $riskLabel = match ($riskLevel) {
                     <p class="eyebrow maroon">FORENSIC TELEMETRY</p>
                     <h2>User activity log (<?= count($activityLogs) ?> recent events)</h2>
                 </div>
+                <a class="outline-button" href="<?= e(url('api/export-audit.php?user_id=' . $targetUserId)) ?>" data-download-link="1">
+                    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m-5-5 5 5 5-5M5 21h14"/></svg>
+                    Export to Excel (.xlsx)
+                </a>
             </div>
             <div class="admin-table-wrap">
                 <table>

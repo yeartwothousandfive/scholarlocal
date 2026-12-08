@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS `studies` (
   `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
   `slug` VARCHAR(180) NOT NULL,
   `title` VARCHAR(255) NOT NULL,
-  `authors` VARCHAR(255) NOT NULL,
+  `authors` VARCHAR(500) NOT NULL,
   `year` SMALLINT UNSIGNED NOT NULL,
   `department` VARCHAR(120) NOT NULL DEFAULT 'PUP Institute of Technology',
   `program` ENUM('DIT','DCvET','DCET','DEET','DECET','DMET','DOMT','DRET') NOT NULL,
@@ -153,6 +153,37 @@ CREATE TABLE IF NOT EXISTS `rate_limits` (
   `window_start` INT UNSIGNED NOT NULL,
   PRIMARY KEY (`bucket_key`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Student/Faculty profile correction requests reviewed by Super Admin
+CREATE TABLE IF NOT EXISTS `profile_change_requests` (
+  `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  `user_id` INT UNSIGNED NOT NULL,
+  `requested_first_name` VARCHAR(60) NOT NULL DEFAULT '',
+  `requested_middle_name` VARCHAR(60) NOT NULL DEFAULT '',
+  `requested_last_name` VARCHAR(60) NOT NULL DEFAULT '',
+  `requested_student_id` VARCHAR(40) NOT NULL DEFAULT '',
+  `requested_program` VARCHAR(20) NOT NULL DEFAULT '',
+  `reason` VARCHAR(500) NOT NULL,
+  `status` ENUM('pending','approved','denied') NOT NULL DEFAULT 'pending',
+  `review_note` VARCHAR(500) NULL DEFAULT NULL,
+  `reviewed_by` INT UNSIGNED NULL DEFAULT NULL,
+  `reviewed_at` DATETIME NULL DEFAULT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_profile_req_user_status` (`user_id`, `status`),
+  KEY `idx_profile_req_status` (`status`, `created_at`),
+  CONSTRAINT `fk_profile_req_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_profile_req_reviewer` FOREIGN KEY (`reviewed_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Cached approximate IP geolocation (City, Province) for fast non-blocking audit logs
+CREATE TABLE IF NOT EXISTS `ip_geo_cache` (
+  `ip_address` VARCHAR(45) NOT NULL,
+  `location` VARCHAR(120) NOT NULL,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`ip_address`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 
 -- Seed accounts (SEED: prefix is automatically hashed with PHP PASSWORD_BCRYPT on first login)
 INSERT IGNORE INTO `users` (`first_name`, `middle_name`, `last_name`, `full_name`, `student_id`, `program`, `email`, `password_hash`, `role`, `account_status`, `email_verified`) VALUES
