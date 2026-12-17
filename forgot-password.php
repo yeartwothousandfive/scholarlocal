@@ -56,35 +56,35 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             } elseif (!is_mailer_configured()) {
                 $message = 'Email delivery is not configured on the server yet. Please contact the repository administrator.';
             } else {
+                enforce_rate_limit('auth_forgot_email', 8, 300, null, false, $submittedEmail);
+
                 // Lookup strictly by institutional email (primary login email)
                 $stmt = $pdo->prepare('SELECT * FROM users WHERE email = ? LIMIT 1');
                 $stmt->execute([$submittedEmail]);
                 $found = $stmt->fetch();
 
                 if (!$found) {
-                    // Check if they accidentally entered their secondary recovery email
-                    $secStmt = $pdo->prepare('SELECT id FROM users WHERE secondary_email = ? LIMIT 1');
-                    $secStmt->execute([$submittedEmail]);
-                    if ($secStmt->fetch()) {
-                        $message = 'Enter your PUP institutional email address to locate your account. We will automatically send the OTP code to your recovery email if configured.';
-                    } else {
-                        $message = 'No active account was found for that institutional email address.';
-                    }
+                    $message = 'No active account was found for that institutional email address.';
                 } elseif ((string) ($found['account_status'] ?? '') === 'suspended') {
                     $message = 'This account is suspended. Please contact the repository administrator.';
+                } elseif ((string) ($found['account_status'] ?? '') === 'pending' && (int) ($found['email_verified'] ?? 0) === 0) {
+                    $message = 'This account has not completed email verification yet. Please sign in to verify your institutional email first.';
                 } else {
                     $wait = VERIFY_RESEND_COOLDOWN - (time() - (int) ($found['verify_sent_at'] ?? 0));
                     $deliveryEmail = get_otp_delivery_email($found);
                     $masked = mask_email($deliveryEmail);
 
-                    if ($wait > 0 && (string) ($found['otp_purpose'] ?? '') === 'password_reset') {
-                        $_SESSION['pw_reset_user_id'] = (int) $found['id'];
-                        $_SESSION['pw_reset_masked'] = $masked;
-                        $resetAccount = $found;
-                        $resetDeliveryMasked = $masked;
-                        $step = 'verify';
-                        $message = "A reset code was recently sent to {$masked}. Please check your inbox or wait {$wait}s to resend.";
-                        $messageType = 'success';
+                    if ($wait > 0) {
+                        // Only resume the verify step if THIS session already initiated the reset for this account
+                        if ($resetUserId === (int) $found['id'] && (string) ($found['otp_purpose'] ?? '') === 'password_reset') {
+                            $resetAccount = $found;
+                            $resetDeliveryMasked = $masked;
+                            $step = 'verify';
+                            $message = "A reset code was recently sent to {$masked}. Please check your inbox or wait {$wait}s to resend.";
+                            $messageType = 'success';
+                        } else {
+                            $message = "A verification code was recently sent for this account. Please wait {$wait} seconds before requesting a new code.";
+                        }
                     } else {
                         $sent = issue_user_otp($pdo, $found, 'password_reset', $deliveryEmail);
                         if ($sent) {
@@ -130,11 +130,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if (strlen($code) !== 6) {
                 $message = 'Enter the 6-digit verification code sent to your email.';
                 $hasOtpError = true;
-            } elseif (strlen($newPassword) < 8) {
-                $message = 'Your new password must be at least 8 characters long.';
+            } elseif (strlen($newPassword) < 8 || trim($newPassword) === '') {
+                $message = 'Your new password must be at least 8 non-space characters long.';
+            } elseif (strlen($newPassword) > 72) {
+                $message = 'Your new password must be 72 characters or fewer.';
             } elseif ($newPassword !== $confirmPassword) {
                 $message = 'New password and confirmation do not match.';
             } else {
+                enforce_rate_limit('auth_forgot_verify', 12, 300, null, false, 'u' . (int) $resetAccount['id']);
                 $result = verify_user_otp($pdo, (int) $resetAccount['id'], $code, 'password_reset');
                 if ($result === 'ok') {
                     $newHash = password_hash($newPassword, PASSWORD_BCRYPT);
@@ -191,7 +194,7 @@ $triesLeft = $resetAccount ? max(0, VERIFY_MAX_ATTEMPTS - (int) ($resetAccount['
     </div>
     <section class="auth-card">
         <a class="auth-brand" href="<?= e(url('index.php')) ?>">
-            <img class="seal" src="<?= e(url('assets/images/scholarlocal-logo.png')) ?>" alt="ScholarLocal logo" width="48" height="48">
+            <img class="seal" src="<?= e(url('assets/images/scholarlocal-logo.png')) ?>" alt="" width="40" height="40">
             <span>
                 <strong>ScholarLocal</strong>
                 <small>Account Recovery</small>
@@ -217,7 +220,7 @@ $triesLeft = $resetAccount ? max(0, VERIFY_MAX_ATTEMPTS - (int) ($resetAccount['
                 </label>
 
                 <?php if ($message !== ''): ?>
-                    <p class="form-message <?= e($messageType) ?>" role="alert" aria-live="polite"><?= e($message) ?></p>
+                    <p class="form-message <?= e($messageType) ?>" role="<?= $messageType === 'error' ? 'alert' : 'status' ?>"><?= e($message) ?></p>
                 <?php endif; ?>
 
                 <button class="auth-submit" type="submit">Send 6-digit recovery code</button>
@@ -243,50 +246,49 @@ $triesLeft = $resetAccount ? max(0, VERIFY_MAX_ATTEMPTS - (int) ($resetAccount['
                 <span class="otp-label" id="otp-label">6-digit recovery code</span>
                 <div class="otp<?= $hasOtpError ? ' error' : '' ?>" id="otp" role="group" aria-labelledby="otp-label">
                     <?php for ($i = 1; $i <= 6; $i++): ?>
-                        <input inputmode="numeric" maxlength="1" aria-label="Digit <?= $i ?>"
-                            <?= $i === 1 ? 'autocomplete="one-time-code" autofocus' : '' ?>>
+                        <input inputmode="numeric" <?= $i === 1 ? 'maxlength="6" autocomplete="one-time-code" autofocus' : 'maxlength="1"' ?> aria-label="Digit <?= $i ?>">
                     <?php endfor; ?>
                 </div>
 
                 <div class="otp-meta">
-                    <span id="expiry" data-seconds="<?= $expiresIn ?>" aria-live="polite"></span>
+                    <span id="expiry" data-seconds="<?= $expiresIn ?>"></span>
                     <span><?= $triesLeft ?> attempt<?= $triesLeft === 1 ? '' : 's' ?> left</span>
                 </div>
 
-                <label>
-                    <span>New password</span>
+                <div class="auth-field-group">
+                    <label for="resetNewPassword">New password</label>
                     <div class="field">
-                        <input name="new_password" type="password" minlength="8" autocomplete="new-password" placeholder="At least 8 characters" required>
+                        <input id="resetNewPassword" name="new_password" type="password" minlength="8" maxlength="72" autocomplete="new-password" placeholder="At least 8 characters" required>
                         <button type="button" class="toggle-password" aria-label="Show password" aria-pressed="false">
                             <svg class="icon-eye" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>
                             <svg class="icon-eye-off" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display:none"><path d="M17.94 17.94A10.9 10.9 0 0 1 12 19c-6.5 0-10-7-10-7a18.5 18.5 0 0 1 5.06-5.94"/><path d="M9.9 4.24A10.9 10.9 0 0 1 12 5c6.5 0 10 7 10 7a18.5 18.5 0 0 1-2.16 3.19"/><path d="M1 1l22 22"/></svg>
                         </button>
                     </div>
-                </label>
+                </div>
 
-                <label>
-                    <span>Confirm new password</span>
+                <div class="auth-field-group">
+                    <label for="resetConfirmPassword">Confirm new password</label>
                     <div class="field">
-                        <input name="confirm_password" type="password" minlength="8" autocomplete="new-password" placeholder="Re-enter new password" required>
+                        <input id="resetConfirmPassword" name="confirm_password" type="password" minlength="8" maxlength="72" autocomplete="new-password" placeholder="Re-enter new password" required>
                         <button type="button" class="toggle-password" aria-label="Show password" aria-pressed="false">
                             <svg class="icon-eye" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>
                             <svg class="icon-eye-off" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display:none"><path d="M17.94 17.94A10.9 10.9 0 0 1 12 19c-6.5 0-10-7-10-7a18.5 18.5 0 0 1 5.06-5.94"/><path d="M9.9 4.24A10.9 10.9 0 0 1 12 5c6.5 0 10 7 10 7a18.5 18.5 0 0 1-2.16 3.19"/><path d="M1 1l22 22"/></svg>
                         </button>
                     </div>
-                </label>
+                </div>
 
                 <?php if ($message !== ''): ?>
-                    <p class="form-message <?= e($messageType) ?>" role="alert" aria-live="polite"><?= e($message) ?></p>
+                    <p class="form-message <?= e($messageType) ?>" role="<?= $messageType === 'error' ? 'alert' : 'status' ?>"><?= e($message) ?></p>
                 <?php endif; ?>
 
-                <button class="auth-submit" id="verify-btn" type="submit" disabled>Reset password</button>
+                <button class="auth-submit" id="verify-btn" type="submit">Reset password</button>
             </form>
 
             <div class="auth-links">
                 <form method="post" action="<?= e(url('forgot-password.php')) ?>" style="display:inline;">
                     <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
                     <input type="hidden" name="action" value="resend_otp">
-                    <button type="submit" id="resend" data-seconds="<?= $resendIn ?>" disabled>Resend code</button>
+                    <button type="submit" id="resend" data-seconds="<?= $resendIn ?>">Resend code</button>
                 </form>
                 <span>&middot;</span>
                 <form method="post" action="<?= e(url('forgot-password.php')) ?>" style="display:inline;">

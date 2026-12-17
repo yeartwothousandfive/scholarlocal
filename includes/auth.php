@@ -84,13 +84,59 @@ function safe_redirect_path(?string $target, string $fallback = 'index.php'): st
     }
     if (
         str_contains($target, '://')
+        || str_contains($target, '\\')
         || str_starts_with($target, '//')
-        || str_starts_with($target, '\\')
-        || preg_match('/[\r\n]/', $target)
+        || preg_match('/[\x00-\x1F\x7F]/', $target)
     ) {
         return $fallback;
     }
-    return ltrim($target, '/');
+    $clean = ltrim($target, '/');
+    if ($clean === '' || str_starts_with($clean, '//')) {
+        return $fallback;
+    }
+    $parsed = parse_url($clean);
+    if ($parsed === false || isset($parsed['scheme']) || isset($parsed['host']) || isset($parsed['user']) || isset($parsed['pass'])) {
+        return $fallback;
+    }
+    return $clean;
+}
+
+function rotate_csrf_token(): string
+{
+    $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+    return $_SESSION['csrf_token'];
+}
+
+/**
+ * Generates a short-lived HMAC token authorizing the current user's session to load
+ * a specific study PDF inside the inline viewer.
+ */
+function create_pdf_viewer_token(int $userId, int $studyId): string
+{
+    if (empty($_SESSION['_pdf_view_secret'])) {
+        $_SESSION['_pdf_view_secret'] = bin2hex(random_bytes(32));
+    }
+    $exp = time() + 1800; // 30 minutes
+    $sig = hash_hmac('sha256', "{$userId}|{$studyId}|{$exp}", (string) $_SESSION['_pdf_view_secret']);
+    return "{$exp}.{$sig}";
+}
+
+function verify_pdf_viewer_token(int $userId, int $studyId, string $token): bool
+{
+    $secret = (string) ($_SESSION['_pdf_view_secret'] ?? '');
+    if ($secret === '' || !str_contains($token, '.')) {
+        return false;
+    }
+    [$expStr, $sig] = explode('.', $token, 2);
+    if (!ctype_digit($expStr) || $sig === '') {
+        return false;
+    }
+    $exp = (int) $expStr;
+    if ($exp < time()) {
+        return false;
+    }
+    $expected = hash_hmac('sha256', "{$userId}|{$studyId}|{$exp}", $secret);
+    return hash_equals($expected, $sig);
 }
 
 function csrf_token(): string
@@ -132,7 +178,7 @@ function current_user(bool $refresh = false): ?array
     $row = $stmt->fetch();
 
     if (!$row || $row['account_status'] !== 'active') {
-        unset($_SESSION['user_id'], $_SESSION['user_role']);
+        unset($_SESSION['user_id'], $_SESSION['user_role'], $_SESSION['_pdf_view_secret']);
         $cached = true;
         $user = null;
         return null;
@@ -217,15 +263,19 @@ function log_audit(?int $userId, string $action, string $targetType = '', ?int $
             $ua,
         ]);
     } catch (Throwable $ex) {
-        // Non-fatal audit logging
+        error_log('[ScholarLocal Audit] ' . $ex->getMessage());
     }
 }
 
 /**
  * Verifies a password and automatically upgrades seeded placeholder hashes to BCRYPT on first login.
+ * Runs a constant-time dummy verification when no user row exists to mitigate timing enumeration.
  */
 function verify_user_password(PDO $pdo, array $userRow, string $plainPassword): bool
 {
+    if (strlen($plainPassword) > 72) {
+        return false;
+    }
     $stored = (string) ($userRow['password_hash'] ?? '');
     if (str_starts_with($stored, 'SEED:')) {
         $expected = substr($stored, 5);
@@ -238,4 +288,10 @@ function verify_user_password(PDO $pdo, array $userRow, string $plainPassword): 
         return true;
     }
     return password_verify($plainPassword, $stored);
+}
+
+function dummy_password_verify(string $plainPassword): void
+{
+    static $dummyHash = '$2y$10$usesomesillystringfore7hnbRJHxXVLeakoG8K30oukPsA.ztMG';
+    password_verify(substr($plainPassword, 0, 72), $dummyHash);
 }

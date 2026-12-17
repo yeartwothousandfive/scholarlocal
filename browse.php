@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/tfidf.php';
+require_once __DIR__ . '/includes/rate_limit.php';
 
 $user = current_user();
 if (!$user && !is_setting_enabled('public_repository_access', true)) {
@@ -12,8 +13,14 @@ if (!$user && !is_setting_enabled('public_repository_access', true)) {
 
 $pdo = get_db();
 
-$query = trim((string) ($_GET['q'] ?? ''));
-$authorFilter = trim((string) ($_GET['author'] ?? ''));
+$query = mb_substr(trim((string) ($_GET['q'] ?? '')), 0, 200, 'UTF-8');
+if ($query !== '' && mb_strlen($query, 'UTF-8') < 2) {
+    $query = '';
+}
+if ($query !== '') {
+    enforce_rate_limit('browse_search', 60, 60, $user, false);
+}
+$authorFilter = mb_substr(trim((string) ($_GET['author'] ?? '')), 0, 120, 'UTF-8');
 $sort = (string) ($_GET['sort'] ?? 'relevance');
 if (!in_array($sort, ['relevance', 'newest', 'views'], true)) {
     $sort = 'relevance';
@@ -21,11 +28,13 @@ if (!in_array($sort, ['relevance', 'newest', 'views'], true)) {
 
 $selectedYears = [];
 if (!empty($_GET['year']) && is_string($_GET['year'])) {
-    $selectedYears[] = (string) $_GET['year'];
+    $rawYear = trim((string) $_GET['year']);
+    $selectedYears[] = (ctype_digit($rawYear) && (int) $rawYear <= 2021) ? '2021-earlier' : $rawYear;
 }
 if (!empty($_GET['years']) && is_array($_GET['years'])) {
     foreach ($_GET['years'] as $y) {
-        $selectedYears[] = (string) $y;
+        $rawY = trim((string) $y);
+        $selectedYears[] = (ctype_digit($rawY) && (int) $rawY <= 2021) ? '2021-earlier' : $rawY;
     }
 }
 $selectedYears = array_values(array_unique(array_filter($selectedYears)));
@@ -78,8 +87,12 @@ $filtered = array_values(array_filter($allStudies, static function (array $s) us
     if (!empty($selectedPrograms) && !in_array($s['program'], $selectedPrograms, true)) {
         return false;
     }
-    if ($authorFilter !== '' && stripos((string) $s['authors'], $authorFilter) === false) {
-        return false;
+    if ($authorFilter !== '') {
+        $foldedAuthors = tfidf_fold_ascii((string) $s['authors']);
+        $foldedFilter = tfidf_fold_ascii($authorFilter);
+        if ($foldedFilter !== '' && !str_contains($foldedAuthors, $foldedFilter)) {
+            return false;
+        }
     }
     return true;
 }));
@@ -88,7 +101,10 @@ $filtered = array_values(array_filter($allStudies, static function (array $s) us
 $scoreById = [];
 $matchInfoById = [];
 if ($query !== '') {
-    $candidateIds = array_map(static fn(array $s): int => (int) $s['id'], $filtered);
+    $hasActiveFilters = !empty($selectedYears) || !empty($selectedPrograms) || $authorFilter !== '';
+    $candidateIds = $hasActiveFilters
+        ? array_map(static fn(array $s): int => (int) $s['id'], $filtered)
+        : null;
     $ranked = tfidf_rank_studies_indexed($pdo, $query, $candidateIds);
     $byId = [];
     foreach ($filtered as $s) {
@@ -134,21 +150,31 @@ $clearAuthorUrl = url('browse.php' . (!empty($clearAuthorParams) ? '?' . http_bu
 $activeFilterCount = count($selectedYears) + count($selectedPrograms);
 
 /**
- * Safely highlights matched query terms inside an escaped snippet.
+ * Safely highlights matched query terms without corrupting HTML entities (e.g. &amp;).
+ * Splits raw text first, then HTML-escapes every matched and unmatched segment.
  */
 function highlight_snippet_html(string $snippet, string $query): string
 {
-    $escaped = e($snippet);
-    $words = array_values(array_filter(
-        preg_split('/\s+/', trim($query)) ?: [],
+    $words = array_values(array_unique(array_filter(
+        preg_split('/[^\p{L}\p{N}]+/u', trim($query)) ?: [],
         static fn(string $w): bool => mb_strlen($w, 'UTF-8') >= 2
-    ));
+    )));
     if (empty($words)) {
-        return $escaped;
+        return e($snippet);
     }
-    $patterns = array_map(static fn(string $w): string => preg_quote(e($w), '/'), $words);
-    $regex = '/(' . implode('|', $patterns) . ')/iu';
-    return preg_replace($regex, '<mark>$1</mark>', $escaped) ?? $escaped;
+    usort($words, static fn(string $a, string $b): int => mb_strlen($b, 'UTF-8') <=> mb_strlen($a, 'UTF-8'));
+    $words = array_slice($words, 0, 12);
+    $patterns = array_map(static fn(string $w): string => preg_quote($w, '/'), $words);
+    $regex = '/((?<![\p{L}\p{N}])(?:' . implode('|', $patterns) . ')(?![\p{L}\p{N}]))/iu';
+    $parts = preg_split($regex, $snippet, -1, PREG_SPLIT_DELIM_CAPTURE);
+    if (!is_array($parts)) {
+        return e($snippet);
+    }
+    $html = '';
+    foreach ($parts as $idx => $part) {
+        $html .= ($idx % 2 === 1) ? ('<mark>' . e($part) . '</mark>') : e($part);
+    }
+    return $html;
 }
 
 $pageTitle = ($query !== '' ? "Results for \"$query\" · " : 'Browse Studies · ') . APP_NAME;
@@ -244,7 +270,7 @@ require __DIR__ . '/includes/header.php';
                     <?php foreach ($selectedPrograms as $p): ?><input type="hidden" name="programs[]" value="<?= e($p) ?>"><?php endforeach; ?>
                     <label>
                         Sort by
-                        <select name="sort" onchange="this.form.submit()">
+                        <select name="sort" data-auto-submit="1">
                             <option value="relevance" <?= $sort === 'relevance' ? 'selected' : '' ?>>Most relevant</option>
                             <option value="newest" <?= $sort === 'newest' ? 'selected' : '' ?>>Newest first</option>
                             <option value="views" <?= $sort === 'views' ? 'selected' : '' ?>>Most viewed</option>
@@ -273,7 +299,7 @@ require __DIR__ . '/includes/header.php';
                                 <span class="fulltext-badge">Matched in full PDF</span>
                             <?php endif; ?>
                             <?php if (isset($scoreById[$idKey])): ?>
-                                <span class="similarity-badge"><?= (int) round($scoreById[$idKey] * 100) ?>% relevance</span>
+                                <span class="similarity-badge"><?= max(1, (int) round($scoreById[$idKey] * 100)) ?>% relevance</span>
                             <?php endif; ?>
                         </div>
                         <h3><?= e($study['title']) ?></h3>

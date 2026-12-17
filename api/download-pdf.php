@@ -21,9 +21,9 @@ if ($studyId <= 0) {
 $pdo = get_db();
 
 if (is_admin($user)) {
-    $stmt = $pdo->prepare('SELECT * FROM studies WHERE id = ? LIMIT 1');
+    $stmt = $pdo->prepare('SELECT id, pdf_filename, file_status, review_status FROM studies WHERE id = ? LIMIT 1');
 } else {
-    $stmt = $pdo->prepare("SELECT * FROM studies WHERE id = ? AND review_status = 'approved' LIMIT 1");
+    $stmt = $pdo->prepare("SELECT id, pdf_filename, file_status, review_status FROM studies WHERE id = ? AND review_status = 'approved' LIMIT 1");
 }
 $stmt->execute([$studyId]);
 $study = $stmt->fetch();
@@ -44,16 +44,24 @@ if (!is_admin($user)) {
 }
 
 $safeFile = basename((string) $study['pdf_filename']);
-$filePath = UPLOAD_DIR . '/' . $safeFile;
+$uploadRoot = realpath(UPLOAD_DIR);
+$filePath = $uploadRoot !== false ? realpath($uploadRoot . DIRECTORY_SEPARATOR . $safeFile) : false;
 
-if (!is_file($filePath) || !is_readable($filePath)) {
+if (
+    $uploadRoot === false
+    || $filePath === false
+    || !str_starts_with($filePath, $uploadRoot . DIRECTORY_SEPARATOR)
+    || !is_file($filePath)
+    || !is_readable($filePath)
+) {
     http_response_code(404);
     exit('PDF file not found on server storage.');
 }
 
 log_audit((int) $user['id'], 'PDF_DOWNLOADED', 'study', $studyId, "Downloaded {$safeFile}");
+session_write_close();
 
-if (ob_get_level() > 0) {
+while (ob_get_level() > 0) {
     ob_end_clean();
 }
 

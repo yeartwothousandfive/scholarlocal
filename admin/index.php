@@ -91,13 +91,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             || !is_valid_pup_email($email)
             || strlen($email) > 160
             || strlen($password) < 8
+            || trim($password) === ''
+            || strlen($password) > 72
         ) {
             header('Location: ' . url('admin/index.php?section=users&notice=user_invalid'));
             exit;
         }
 
-        $dup = $pdo->prepare('SELECT id FROM users WHERE email = ? OR student_id = ? LIMIT 1');
-        $dup->execute([$email, $studentId]);
+        $dup = $pdo->prepare('SELECT id FROM users WHERE email = ? OR secondary_email = ? OR student_id = ? LIMIT 1');
+        $dup->execute([$email, $email, $studentId]);
         if ($dup->fetch()) {
             header('Location: ' . url('admin/index.php?section=users&notice=user_exists'));
             exit;
@@ -132,7 +134,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if ($postAction === 'toggle_setting') {
         $settingKey = trim((string) ($_POST['setting_key'] ?? ''));
         $newValue = (string) ($_POST['setting_value'] ?? '');
-        if ($settingKey !== '' && set_setting($settingKey, $newValue)) {
+        if ($settingKey !== '' && $settingKey !== 'schema_version' && set_setting($settingKey, $newValue)) {
             log_audit((int) $admin['id'], 'SETTING_UPDATED', 'system_setting', null, "{$settingKey} => {$newValue}");
             header('Location: ' . url('admin/index.php?section=settings&notice=settings_updated'));
             exit;
@@ -175,12 +177,17 @@ $profileChangeRequests = ($isSuper && $section === 'users')
     )->fetchAll()
     : [];
 
+// Exclude multi-megabyte extracted_text from listing queries to prevent OOM on Render
 $studies = ($section === 'repository')
-    ? $pdo->query('SELECT * FROM studies ORDER BY id DESC')->fetchAll()
+    ? $pdo->query('SELECT id, slug, title, authors, year, program, keywords, extraction_method, pdf_filename, file_status, review_status, view_count, created_at, updated_at FROM studies ORDER BY id DESC')->fetchAll()
     : [];
 $requests = ($section === 'overview' || $section === 'requests')
     ? $pdo->query(
-        'SELECT dr.*, u.full_name, u.student_id, u.program FROM download_requests dr JOIN users u ON u.id = dr.user_id ORDER BY dr.id DESC'
+        'SELECT dr.*, u.full_name, u.student_id, u.program AS requester_program, COALESCE(s.program, u.program) AS study_program
+         FROM download_requests dr
+         JOIN users u ON u.id = dr.user_id
+         LEFT JOIN studies s ON s.id = dr.study_id
+         ORDER BY dr.id DESC'
     )->fetchAll()
     : [];
 $usersList = ($isSuper && $section === 'users')
@@ -208,15 +215,26 @@ if (!empty($usersList)) {
 }
 
 $settings = ($isSuper && $section === 'settings')
-    ? $pdo->query('SELECT * FROM system_settings ORDER BY setting_key ASC')->fetchAll()
+    ? $pdo->query("SELECT * FROM system_settings WHERE setting_key != 'schema_version' ORDER BY setting_key ASC")->fetchAll()
     : [];
-$auditLogs = ($section === 'audit')
-    ? $pdo->query(
-        'SELECT a.*, u.full_name, u.email FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id ORDER BY a.id DESC LIMIT 100'
-    )->fetchAll()
-    : [];
-if (!empty($auditLogs)) {
-    scholarlocal_enrich_log_locations($pdo, $auditLogs, 8);
+$auditLogs = [];
+if ($section === 'audit') {
+    if ($isSuper) {
+        $auditLogs = $pdo->query(
+            'SELECT a.*, u.full_name, u.email FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id ORDER BY a.id DESC LIMIT 100'
+        )->fetchAll();
+        if (!empty($auditLogs)) {
+            scholarlocal_enrich_log_locations($pdo, $auditLogs, 4);
+        }
+    } else {
+        $auditLogs = $pdo->query(
+            "SELECT a.*, u.full_name, u.email
+             FROM audit_logs a
+             LEFT JOIN users u ON u.id = a.user_id
+             WHERE a.target_type IN ('study', 'download_request')
+             ORDER BY a.id DESC LIMIT 100"
+        )->fetchAll();
+    }
 }
 
 $mailTransport = get_mailer_transport();
@@ -252,7 +270,7 @@ $sectionTitles = [
     <aside class="admin-sidebar" id="adminSidebar" aria-label="Administration sidebar">
         <div class="admin-sidebar-top">
             <a class="admin-brand" href="<?= e(url('index.php')) ?>">
-                <img class="seal" src="<?= e(url('assets/images/scholarlocal-logo.png')) ?>" alt="ScholarLocal logo" width="48" height="48">
+                <img class="seal" src="<?= e(url('assets/images/scholarlocal-logo.png')) ?>" alt="" width="40" height="40">
                 <span>
                     <strong>ScholarLocal</strong>
                     <small>Repository Administration</small>
@@ -284,14 +302,17 @@ $sectionTitles = [
             <a class="<?= $section === 'audit' ? 'active' : '' ?>" <?= $section === 'audit' ? 'aria-current="page"' : '' ?> href="<?= e(url('admin/index.php?section=audit')) ?>">Audit logs</a>
             <a href="<?= e(url('account.php')) ?>">Account settings</a>
         </nav>
-        <a class="admin-signout" href="<?= e(url('logout.php?token=' . urlencode(csrf_token()))) ?>">Sign out</a>
+        <form method="post" action="<?= e(url('logout.php')) ?>">
+            <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
+            <button class="admin-signout" type="submit" style="width:100%;text-align:left;cursor:pointer;">Sign out</button>
+        </form>
     </aside>
 
     <section class="admin-content" id="main-content">
         <header class="admin-topbar">
             <div class="admin-topbar-left">
                 <button type="button" class="admin-menu-toggle" id="adminDrawerOpen" aria-label="Open navigation menu" aria-controls="adminSidebar" aria-expanded="false">
-                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+                    <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
                 </button>
                 <div>
                     <p class="eyebrow maroon"><?= $isSuper ? 'SYSTEM GOVERNANCE' : 'LIBRARIAN WORKSPACE' ?></p>
@@ -358,7 +379,7 @@ $sectionTitles = [
                     <article><strong><?= $approvedRequests ?></strong><span>Approved requests</span></article>
                     <article><strong><?= $deniedRequests ?></strong><span>Denied requests</span></article>
                 </div>
-                <div class="admin-table-wrap">
+                <div class="admin-table-wrap" tabindex="0" role="region" aria-label="Download requests">
                     <table>
                         <thead>
                             <tr>
@@ -378,7 +399,7 @@ $sectionTitles = [
                                     <tr>
                                         <td>
                                             <strong><?= e($req['study_title']) ?></strong>
-                                            <small><?= e($req['program']) ?></small>
+                                            <small><?= e($req['study_program'] ?? $req['requester_program'] ?? '') ?></small>
                                         </td>
                                         <td>
                                             <strong><?= e($req['full_name']) ?></strong>
@@ -390,7 +411,7 @@ $sectionTitles = [
                                                 <small>Review note: <?= e($req['review_note']) ?></small>
                                             <?php endif; ?>
                                         </td>
-                                        <td><?= e(date('M j, Y g:i A', strtotime((string) $req['created_at']))) ?></td>
+                                        <td><?= e(scholarlocal_format_manila((string) $req['created_at'], 'M j, Y g:i A')) ?></td>
                                         <td><span class="status <?= e($req['status']) ?>"><?= e($req['status']) ?></span></td>
                                         <td>
                                             <form class="request-actions" method="post" action="<?= e(url('api/download-request.php')) ?>">
@@ -399,7 +420,7 @@ $sectionTitles = [
                                                 <input type="hidden" name="request_id" value="<?= (int) $req['id'] ?>">
                                                 <input type="hidden" name="return_section" value="<?= e($section) ?>">
                                                 <?php if ($req['status'] === 'pending'): ?>
-                                                    <input class="admin-inline-note" type="text" name="review_note" maxlength="255" placeholder="Optional note">
+                                                    <input class="admin-inline-note" type="text" name="review_note" maxlength="255" placeholder="Optional note" aria-label="Optional review note">
                                                     <button class="approve-action" type="submit" name="status" value="approved">Approve</button>
                                                     <button class="deny-action" type="submit" name="status" value="denied">Deny</button>
                                                 <?php else: ?>
@@ -685,7 +706,7 @@ $sectionTitles = [
                                                     <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
                                                     <input type="hidden" name="action" value="review">
                                                     <input type="hidden" name="request_id" value="<?= (int) $pr['id'] ?>">
-                                                    <input class="admin-inline-note" type="text" name="review_note" maxlength="255" placeholder="Optional note">
+                                                    <input class="admin-inline-note" type="text" name="review_note" maxlength="255" placeholder="Optional note" aria-label="Optional profile review note">
                                                     <button class="approve-action" type="submit" name="decision" value="approved">Approve &amp; Apply</button>
                                                     <button class="deny-action" type="submit" name="decision" value="denied">Deny</button>
                                                 </form>
@@ -839,7 +860,7 @@ $sectionTitles = [
                         </button>
                     </form>
                 </div>
-                <div class="admin-table-wrap">
+                <div class="admin-table-wrap" tabindex="0" role="region" aria-label="Audit logs">
                     <table>
                         <thead>
                             <tr>
@@ -857,7 +878,7 @@ $sectionTitles = [
                             <?php else: ?>
                                 <?php foreach ($auditLogs as $log): ?>
                                     <tr>
-                                        <td><?= e(date('M j, Y g:i A', strtotime((string) $log['created_at']))) ?></td>
+                                        <td><?= e(scholarlocal_format_manila((string) $log['created_at'], 'M j, Y g:i A')) ?></td>
                                         <td>
                                             <?php if (!empty($log['user_id']) && $isSuper): ?>
                                                 <strong><a class="user-inspect-link" href="<?= e(url('admin/user-activity.php?id=' . (int) $log['user_id'])) ?>"><?= e($log['full_name'] ?: 'User #' . (int) $log['user_id']) ?></a></strong>
@@ -866,7 +887,7 @@ $sectionTitles = [
                                             <?php else: ?>
                                                 <strong>System / Deleted User</strong>
                                             <?php endif; ?>
-                                            <?php if (!empty($log['email'])): ?><small><?= e($log['email']) ?></small><?php endif; ?>
+                                            <?php if (!empty($log['email'])): ?><small><?= e($isSuper ? (string) $log['email'] : mask_email((string) $log['email'])) ?></small><?php endif; ?>
                                         </td>
                                         <td><span class="status"><?= e($log['action']) ?></span></td>
                                         <td>
@@ -876,10 +897,14 @@ $sectionTitles = [
                                             <?php endif; ?>
                                         </td>
                                         <td>
-                                            <strong><?= e($log['ip_address']) ?></strong>
-                                            <small><?= e($log['location'] ?? 'Unknown') ?></small>
+                                            <?php if ($isSuper): ?>
+                                                <strong><?= e($log['ip_address']) ?></strong>
+                                                <small><?= e($log['location'] ?? 'Unknown') ?></small>
+                                            <?php else: ?>
+                                                <small>Restricted</small>
+                                            <?php endif; ?>
                                         </td>
-                                        <td><?= e($log['device_info'] ?? 'Unknown Device') ?></td>
+                                        <td><?= $isSuper ? e($log['device_info'] ?? 'Unknown Device') : 'Restricted' ?></td>
                                     </tr>
                                 <?php endforeach; ?>
                             <?php endif; ?>

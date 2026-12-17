@@ -36,7 +36,7 @@ if ($study['review_status'] === 'approved') {
         $_SESSION['viewed_studies'] = [];
     }
     if (empty($_SESSION['viewed_studies'][$studyId])) {
-        $pdo->prepare('UPDATE studies SET view_count = view_count + 1 WHERE id = ?')->execute([$studyId]);
+        $pdo->prepare('UPDATE studies SET view_count = view_count + 1, updated_at = updated_at WHERE id = ?')->execute([$studyId]);
         $_SESSION['viewed_studies'][$studyId] = true;
         $study['view_count'] = (int) $study['view_count'] + 1;
     }
@@ -49,12 +49,14 @@ if ($user) {
     $downloadRequest = $reqStmt->fetch() ?: null;
 }
 
-$allStudies = $pdo->query("SELECT * FROM studies WHERE review_status = 'approved'")->fetchAll();
-$relatedMatches = tfidf_related_studies($allStudies, (int) $study['id'], 3);
+$relatedMatches = ($study['review_status'] === 'approved')
+    ? tfidf_related_studies_indexed($pdo, (int) $study['id'], 3)
+    : [];
 
 $keywords = array_values(array_filter(array_map('trim', explode(',', (string) $study['keywords']))));
 $reqStatus = $downloadRequest['status'] ?? null;
-$hasFile = ($study['file_status'] === 'available' && !empty($study['pdf_filename']));
+$pdfDiskPath = !empty($study['pdf_filename']) ? (UPLOAD_DIR . '/' . basename((string) $study['pdf_filename'])) : '';
+$hasFile = ($study['file_status'] === 'available' && $pdfDiskPath !== '' && is_file($pdfDiskPath));
 $watermarkEnabled = is_setting_enabled('pdf_watermark_enabled', true);
 $canViewRealPdf = ($hasFile && $user !== null);
 
@@ -72,8 +74,9 @@ if (isset($_GET['req'])) {
 $loginNext = url('login.php?next=' . urlencode('study.php?id=' . (int) $study['id']));
 $pageTitle = $study['title'] . ' · ' . APP_NAME;
 $activeNav = 'browse';
-$extraScripts = $canViewRealPdf
-    ? '<script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js" defer></script>'
+$extraScripts = '';
+$pdfViewerUrl = $canViewRealPdf
+    ? url('api/view-pdf.php?study_id=' . (int) $study['id'] . '&vtoken=' . urlencode(create_pdf_viewer_token((int) $user['id'], (int) $study['id'])))
     : '';
 require __DIR__ . '/includes/header.php';
 ?>
@@ -186,7 +189,7 @@ require __DIR__ . '/includes/header.php';
                 <div
                     class="pdf-viewer"
                     id="protectedPdfViewer"
-                    data-pdf-url="<?= $canViewRealPdf ? e(url('api/view-pdf.php?study_id=' . (int) $study['id'])) : '' ?>"
+                    data-pdf-url="<?= e($pdfViewerUrl) ?>"
                     data-has-file="<?= $hasFile ? '1' : '0' ?>"
                     data-watermark="<?= ($user && $watermarkEnabled) ? e($watermarkText) : '' ?>"
                 >
@@ -196,7 +199,7 @@ require __DIR__ . '/includes/header.php';
                             <button type="button" id="btnPrevPage" aria-label="Previous page" <?= !$canViewRealPdf ? 'disabled' : '' ?>>&lsaquo;</button>
                             <span id="pdfPageLabel">1 / 1</span>
                             <button type="button" id="btnNextPage" aria-label="Next page" <?= !$canViewRealPdf ? 'disabled' : '' ?>>&rsaquo;</button>
-                            <i></i>
+                            <i aria-hidden="true"></i>
                             <button type="button" id="btnZoomOut" aria-label="Zoom out">&minus;</button>
                             <span id="pdfZoomLabel">100%</span>
                             <button type="button" id="btnZoomIn" aria-label="Zoom in">+</button>
@@ -205,14 +208,20 @@ require __DIR__ . '/includes/header.php';
 
                     <div class="pdf-canvas">
                         <?php if ($user && $watermarkEnabled): ?>
-                            <div class="pdf-watermark-overlay pdf-watermark-tiled" aria-hidden="true">
+                            <div class="pdf-watermark-overlay pdf-watermark-tiled" id="pdfDomWatermark" aria-hidden="true">
                                 <?php for ($wi = 0; $wi < 6; $wi++): ?>
                                     <span><?= e($watermarkText) ?></span>
                                 <?php endfor; ?>
                             </div>
                         <?php endif; ?>
                         <div class="pdf-privacy-veil" id="pdfPrivacyVeil" hidden aria-hidden="true">
-                            <span>Protected Academic View — Focus window to resume reading</span>
+                            <span>Protected Academic View — Return to tab to resume reading</span>
+                        </div>
+                        <div class="download-request-message denied" id="pdfLoadError" role="alert" hidden style="margin:12px;">
+                            <div>
+                                <strong>Unable to render PDF document</strong>
+                                <span id="pdfLoadErrorText">Please refresh the page or check your connection and try again.</span>
+                            </div>
                         </div>
 
                         <?php if ($canViewRealPdf): ?>

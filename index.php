@@ -9,22 +9,8 @@ $years = $pdo->query("SELECT DISTINCT year FROM studies WHERE review_status = 'a
 
 $pageTitle = 'ScholarLocal · PUP Institute of Technology Research Repository';
 $activeNav = 'home';
-$extraHead = '<link href="https://cdn.jsdelivr.net/npm/tom-select@2.3.1/dist/css/tom-select.default.min.css" rel="stylesheet">';
-$extraScripts = <<<'HTML'
-<script src="https://cdn.jsdelivr.net/npm/tom-select@2.3.1/dist/js/tom-select.complete.min.js" defer></script>
-<script>
-document.addEventListener('DOMContentLoaded', function () {
-    if (typeof TomSelect === 'undefined') return;
-    document.querySelectorAll('select.fancy-select').forEach(function (el) {
-        new TomSelect(el, {
-            controlInput: null,
-            allowEmptyOption: true,
-            dropdownParent: 'body'
-        });
-    });
-});
-</script>
-HTML;
+$extraHead = '<link href="https://cdn.jsdelivr.net/npm/tom-select@2.3.1/dist/css/tom-select.default.min.css" rel="stylesheet" crossorigin="anonymous">';
+$extraScripts = '<script src="https://cdn.jsdelivr.net/npm/tom-select@2.3.1/dist/js/tom-select.complete.min.js" defer crossorigin="anonymous"></script>';
 require __DIR__ . '/includes/header.php';
 ?>
 <main id="main-content">

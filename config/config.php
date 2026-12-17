@@ -8,7 +8,7 @@ declare(strict_types=1);
 
 define('APP_NAME', 'ScholarLocal');
 define('APP_SUBTITLE', 'PUP Institute of Technology');
-define('APP_VERSION', '1.3.1');
+define('APP_VERSION', '1.3.2');
 
 // Dynamically detect base URL path so the app works at domain root OR any subfolder
 $envBase = getenv('SCHOLARLOCAL_BASE_URL');
@@ -22,7 +22,7 @@ if ($envBase !== false) {
     if ($appRoot !== false && $docRoot !== false) {
         $normApp = str_replace('\\', '/', $appRoot);
         $normDoc = rtrim(str_replace('\\', '/', $docRoot), '/');
-        if ($normDoc !== '' && str_starts_with($normApp, $normDoc)) {
+        if ($normDoc !== '' && ($normApp === $normDoc || str_starts_with($normApp, $normDoc . '/'))) {
             $rel = substr($normApp, strlen($normDoc));
             $basePath = rtrim($rel, '/');
         }

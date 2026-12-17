@@ -46,28 +46,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         if ($action === 'send_secondary_otp') {
             $newSecondary = strtolower(trim((string) ($_POST['secondary_email'] ?? '')));
+            $currentPassword = (string) ($_POST['current_password'] ?? '');
 
-            if ($newSecondary === '' || !filter_var($newSecondary, FILTER_VALIDATE_EMAIL) || strlen($newSecondary) > 160) {
+            if (!verify_user_password($pdo, $fullUser, $currentPassword)) {
+                $settingsMessage = 'Please enter your current password to add or update your secondary recovery email.';
+            } elseif ($newSecondary === '' || !filter_var($newSecondary, FILTER_VALIDATE_EMAIL) || strlen($newSecondary) > 160) {
                 $settingsMessage = 'Enter a valid secondary email address (e.g., Gmail, Outlook, Yahoo).';
             } elseif ($newSecondary === strtolower((string) $fullUser['email'])) {
                 $settingsMessage = 'Your secondary email must be different from your primary PUP institutional email.';
             } elseif (!is_mailer_configured()) {
                 $settingsMessage = 'Email delivery is not configured on the server yet. Please contact the repository administrator.';
             } else {
-                // Ensure the secondary email is not already another user's primary institutional email
+                // Ensure the secondary email is not already another user's primary or secondary email
                 $dupStmt = $pdo->prepare('SELECT id FROM users WHERE (email = ? OR secondary_email = ?) AND id != ? LIMIT 1');
                 $dupStmt->execute([$newSecondary, $newSecondary, (int) $user['id']]);
                 if ($dupStmt->fetch()) {
                     $settingsMessage = 'That email address is already linked to another ScholarLocal account.';
                 } else {
                     $wait = VERIFY_RESEND_COOLDOWN - (time() - (int) ($fullUser['verify_sent_at'] ?? 0));
-                    if ($wait > 0 && (string) ($fullUser['otp_purpose'] ?? '') === 'secondary_email') {
+                    if ($wait > 0) {
                         $settingsMessage = "Please wait {$wait} seconds before requesting another verification code.";
                     } else {
-                        $pdo->prepare('UPDATE users SET pending_secondary_email = ? WHERE id = ?')
-                            ->execute([$newSecondary, (int) $user['id']]);
                         $sent = issue_user_otp($pdo, $fullUser, 'secondary_email', $newSecondary);
                         if ($sent) {
+                            $pdo->prepare('UPDATE users SET pending_secondary_email = ? WHERE id = ?')
+                                ->execute([$newSecondary, (int) $user['id']]);
                             log_audit((int) $user['id'], 'SECONDARY_EMAIL_OTP_SENT', 'user', (int) $user['id'], 'Requested OTP for secondary email ' . mask_email($newSecondary));
                             $settingsMessage = 'A 6-digit verification code was sent to ' . mask_email($newSecondary) . '. Enter it below to save your recovery email.';
                             $settingsMessageType = 'success';
@@ -86,19 +89,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             } elseif (strlen($code) !== 6) {
                 $settingsMessage = 'Enter the 6-digit verification code sent to ' . mask_email($pendingSec) . '.';
             } else {
-                $res = verify_user_otp($pdo, (int) $user['id'], $code, 'secondary_email');
-                if ($res === 'ok') {
-                    $pdo->prepare('UPDATE users SET secondary_email = ?, secondary_email_verified = 1, pending_secondary_email = NULL WHERE id = ?')
-                        ->execute([$pendingSec, (int) $user['id']]);
-                    log_audit((int) $user['id'], 'SECONDARY_EMAIL_UPDATED', 'user', (int) $user['id'], 'Linked verified recovery email ' . mask_email($pendingSec));
-                    $settingsMessage = 'Secondary recovery email verified and saved. It will be used for OTP codes and password recovery only (never sign-in).';
-                    $settingsMessageType = 'success';
+                $dupStmt = $pdo->prepare('SELECT id FROM users WHERE (email = ? OR secondary_email = ?) AND id != ? LIMIT 1');
+                $dupStmt->execute([$pendingSec, $pendingSec, (int) $user['id']]);
+                if ($dupStmt->fetch()) {
+                    $settingsMessage = 'That email address is already linked to another ScholarLocal account.';
                 } else {
-                    $settingsMessage = match ($res) {
-                        'locked'  => 'Too many incorrect attempts. Request a new verification code.',
-                        'expired' => 'That verification code has expired. Please request a new one.',
-                        default   => 'Incorrect verification code. Please check your inbox and try again.',
-                    };
+                    $res = verify_user_otp($pdo, (int) $user['id'], $code, 'secondary_email');
+                    if ($res === 'ok') {
+                        $pdo->prepare('UPDATE users SET secondary_email = ?, secondary_email_verified = 1, pending_secondary_email = NULL WHERE id = ?')
+                            ->execute([$pendingSec, (int) $user['id']]);
+                        log_audit((int) $user['id'], 'SECONDARY_EMAIL_UPDATED', 'user', (int) $user['id'], 'Linked verified recovery email ' . mask_email($pendingSec));
+                        $settingsMessage = 'Secondary recovery email verified and saved. It will be used for OTP codes and password recovery only (never sign-in).';
+                        $settingsMessageType = 'success';
+                    } else {
+                        $settingsMessage = match ($res) {
+                            'locked'  => 'Too many incorrect attempts. Request a new verification code.',
+                            'expired' => 'That verification code has expired. Please request a new one.',
+                            default   => 'Incorrect verification code. Please check your inbox and try again.',
+                        };
+                    }
                 }
             }
         } elseif ($action === 'send_remove_secondary_otp') {
@@ -107,12 +116,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             } elseif (!is_mailer_configured()) {
                 $settingsMessage = 'Email delivery is not configured on the server yet.';
             } else {
-                $delivery = get_otp_delivery_email($fullUser);
+                // Always deliver removal OTP to the primary institutional email to prevent self-lockout
+                $delivery = strtolower(trim((string) $fullUser['email']));
                 $wait = VERIFY_RESEND_COOLDOWN - (time() - (int) ($fullUser['verify_sent_at'] ?? 0));
-                if ($wait > 0 && (string) ($fullUser['otp_purpose'] ?? '') === 'remove_secondary_email') {
+                if ($wait > 0) {
                     $settingsMessage = "Please wait {$wait} seconds before requesting another code.";
                 } elseif (issue_user_otp($pdo, $fullUser, 'remove_secondary_email', $delivery)) {
-                    $settingsMessage = 'A 6-digit confirmation code was sent to ' . mask_email($delivery) . '. Enter it below to remove your secondary email.';
+                    $settingsMessage = 'A 6-digit confirmation code was sent to your institutional email (' . mask_email($delivery) . '). Enter it below to remove your secondary email.';
                     $settingsMessageType = 'success';
                 } else {
                     $settingsMessage = 'Could not send the confirmation code. Please try again shortly.';
@@ -144,7 +154,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             } else {
                 $delivery = get_otp_delivery_email($fullUser);
                 $wait = VERIFY_RESEND_COOLDOWN - (time() - (int) ($fullUser['verify_sent_at'] ?? 0));
-                if ($wait > 0 && (string) ($fullUser['otp_purpose'] ?? '') === 'change_password') {
+                if ($wait > 0) {
                     $settingsMessage = "Please wait {$wait} seconds before requesting another security code.";
                 } elseif (issue_user_otp($pdo, $fullUser, 'change_password', $delivery)) {
                     log_audit((int) $user['id'], 'PASSWORD_CHANGE_OTP_SENT', 'user', (int) $user['id'], 'Sent password change OTP to ' . mask_email($delivery));
@@ -162,8 +172,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             if (!verify_user_password($pdo, $fullUser, $currentPassword)) {
                 $settingsMessage = 'Your current password is incorrect.';
-            } elseif (strlen($newPassword) < 8) {
-                $settingsMessage = 'Your new password must be at least 8 characters long.';
+            } elseif (strlen($newPassword) < 8 || trim($newPassword) === '') {
+                $settingsMessage = 'Your new password must be at least 8 non-space characters long.';
+            } elseif (strlen($newPassword) > 72) {
+                $settingsMessage = 'Your new password must be 72 characters or fewer.';
             } elseif ($newPassword !== $confirmPassword) {
                 $settingsMessage = 'New password and confirmation do not match.';
             } elseif (strlen($code) !== 6) {
@@ -174,6 +186,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $newHash = password_hash($newPassword, PASSWORD_BCRYPT);
                     $pdo->prepare('UPDATE users SET password_hash = ? WHERE id = ?')
                         ->execute([$newHash, (int) $user['id']]);
+                    session_regenerate_id(true);
+                    rotate_csrf_token();
                     log_audit((int) $user['id'], 'PASSWORD_CHANGED', 'user', (int) $user['id'], 'Changed password with 6-digit OTP verification');
                     $settingsMessage = 'Your password has been updated securely.';
                     $settingsMessageType = 'success';
@@ -195,7 +209,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 }
 
 $stmt = $pdo->prepare(
-    'SELECT dr.*, s.program AS study_program, s.year AS study_year, s.file_status
+    'SELECT dr.*, s.program AS study_program, s.year AS study_year, s.file_status, s.review_status
      FROM download_requests dr
      LEFT JOIN studies s ON s.id = dr.study_id
      WHERE dr.user_id = ?
@@ -285,18 +299,21 @@ require __DIR__ . '/includes/header.php';
                 <?php if (is_admin($user)): ?>
                     <a class="auth-submit" href="<?= e(url('admin/index.php')) ?>">Open Admin Dashboard</a>
                 <?php endif; ?>
-                <a class="outline-button" style="justify-content:center;" href="<?= e(url('logout.php?token=' . urlencode(csrf_token()))) ?>">Sign out</a>
+                <form method="post" action="<?= e(url('logout.php')) ?>">
+                    <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
+                    <button class="outline-button" type="submit" style="width:100%;justify-content:center;">Sign out</button>
+                </form>
             </div>
         </aside>
 
         <div class="account-main-column">
-            <div class="account-tabs" role="tablist" aria-label="Account sections">
-                <a class="account-tab <?= $activeTab === 'settings' ? 'active' : '' ?>" href="<?= e(url('account.php?tab=settings')) ?>" role="tab" aria-selected="<?= $activeTab === 'settings' ? 'true' : 'false' ?>">Account Settings &amp; Security</a>
-                <a class="account-tab <?= $activeTab === 'requests' ? 'active' : '' ?>" href="<?= e(url('account.php?tab=requests')) ?>" role="tab" aria-selected="<?= $activeTab === 'requests' ? 'true' : 'false' ?>">Download Requests (<?= count($myRequests) ?>)</a>
-            </div>
+            <nav class="account-tabs" aria-label="Account sections">
+                <a class="account-tab <?= $activeTab === 'settings' ? 'active' : '' ?>" href="<?= e(url('account.php?tab=settings')) ?>"<?= $activeTab === 'settings' ? ' aria-current="page"' : '' ?>>Account Settings &amp; Security</a>
+                <a class="account-tab <?= $activeTab === 'requests' ? 'active' : '' ?>" href="<?= e(url('account.php?tab=requests')) ?>"<?= $activeTab === 'requests' ? ' aria-current="page"' : '' ?>>Download Requests (<?= count($myRequests) ?>)</a>
+            </nav>
 
             <?php if ($settingsMessage !== ''): ?>
-                <div class="admin-notice <?= $settingsMessageType === 'success' ? 'success' : 'error' ?>" role="status" aria-live="polite" style="margin-top:0;margin-bottom:18px;">
+                <div class="admin-notice <?= $settingsMessageType === 'success' ? 'success' : 'error' ?>" role="<?= $settingsMessageType === 'success' ? 'status' : 'alert' ?>" style="margin-top:0;margin-bottom:18px;">
                     <?= e($settingsMessage) ?>
                 </div>
             <?php endif; ?>
@@ -361,7 +378,7 @@ require __DIR__ . '/includes/header.php';
                     <?php if (!empty($myProfileRequests)): ?>
                         <div style="margin-top:20px;">
                             <h3 class="subpanel-title">My profile correction requests</h3>
-                            <div class="admin-table-wrap">
+                            <div class="admin-table-wrap" tabindex="0" role="region" aria-label="Profile correction requests">
                                 <table>
                                     <thead>
                                         <tr>
@@ -411,13 +428,17 @@ require __DIR__ . '/includes/header.php';
                     <form class="settings-form-stack" method="post" action="<?= e(url('account.php?tab=settings')) ?>">
                         <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
                         <input type="hidden" name="action" value="send_secondary_otp">
-                        <label>
-                            <span><?= $hasSecondary ? 'New secondary email address' : 'Secondary email address' ?></span>
+                        <label for="secondaryCurrentPassword">
+                            <span>Current password (required for security)</span>
+                            <input id="secondaryCurrentPassword" name="current_password" type="password" maxlength="72" autocomplete="current-password" placeholder="Enter your current password" required>
+                        </label>
+                        <div class="settings-field-group">
+                            <label for="secondaryEmailInput"><?= $hasSecondary ? 'New secondary email address' : 'Secondary email address' ?></label>
                             <div class="inline-action-row">
-                                <input name="secondary_email" type="email" maxlength="160" value="<?= e($pendingSecondary ?: ($hasSecondary ? (string) $fullUser['secondary_email'] : '')) ?>" placeholder="yourname@gmail.com" required>
+                                <input id="secondaryEmailInput" name="secondary_email" type="email" maxlength="160" value="<?= e($pendingSecondary ?: ($hasSecondary ? (string) $fullUser['secondary_email'] : '')) ?>" placeholder="yourname@gmail.com" required>
                                 <button class="save-settings" type="submit">Send 6-digit OTP</button>
                             </div>
-                        </label>
+                        </div>
                     </form>
 
                     <?php if ($pendingSecondary !== '' && $otpActive && $otpPurpose === 'secondary_email'): ?>
@@ -443,9 +464,9 @@ require __DIR__ . '/includes/header.php';
                                 <form class="otp-confirm-box" method="post" action="<?= e(url('account.php?tab=settings')) ?>" style="margin-top:12px;">
                                     <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
                                     <input type="hidden" name="action" value="confirm_remove_secondary_otp">
-                                    <p>Enter the 6-digit code sent to <strong><?= e($otpDeliveryTarget) ?></strong> to confirm removal:</p>
+                                    <p>Enter the 6-digit code sent to your institutional email (<strong><?= e(mask_email((string) $fullUser['email'])) ?></strong>) to confirm removal:</p>
                                     <div class="inline-action-row">
-                                        <input name="otp_code" type="text" inputmode="numeric" pattern="\d{6}" maxlength="6" placeholder="000000" required>
+                                        <input name="otp_code" type="text" inputmode="numeric" pattern="\d{6}" maxlength="6" placeholder="000000" aria-label="6-digit removal confirmation code" required>
                                         <button class="deny-action-btn" type="submit">Confirm Removal</button>
                                     </div>
                                 </form>
@@ -510,7 +531,7 @@ require __DIR__ . '/includes/header.php';
                         <article><strong><?= $deniedCount ?></strong><span>Denied</span></article>
                     </div>
 
-                    <div class="admin-table-wrap">
+                    <div class="admin-table-wrap" tabindex="0" role="region" aria-label="My download requests">
                         <table>
                             <thead>
                                 <tr>
@@ -545,7 +566,7 @@ require __DIR__ . '/includes/header.php';
                                             <td><?= e(date('M j, Y', strtotime((string) $req['created_at']))) ?></td>
                                             <td><span class="status <?= e($req['status']) ?>"><?= e($req['status']) ?></span></td>
                                             <td>
-                                                <?php if ($req['status'] === 'approved' && ($req['file_status'] ?? '') === 'available'): ?>
+                                                <?php if ($req['status'] === 'approved' && ($req['file_status'] ?? '') === 'available' && ($req['review_status'] ?? '') === 'approved'): ?>
                                                     <a class="outline-button download-request-button approved" href="<?= e(url('api/download-pdf.php?study_id=' . (int) $req['study_id'])) ?>">Download PDF</a>
                                                 <?php else: ?>
                                                     <a class="outline-button" href="<?= e(url('study.php?id=' . (int) $req['study_id'])) ?>">View study</a>

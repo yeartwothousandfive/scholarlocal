@@ -8,6 +8,7 @@ declare(strict_types=1);
  * re-run PDF/OCR extraction a second time when publishing.
  */
 require_once dirname(__DIR__) . '/includes/auth.php';
+require_once dirname(__DIR__) . '/includes/rate_limit.php';
 require_once dirname(__DIR__) . '/includes/pdf_parser.php';
 
 @set_time_limit(240);
@@ -25,6 +26,8 @@ if (!$admin || !is_admin($admin)) {
     echo json_encode(['ok' => false, 'error' => 'Administrator access required.']);
     exit;
 }
+
+enforce_rate_limit('extract_pdf', 20, 300, $admin, true);
 
 if (!verify_csrf($_POST['csrf_token'] ?? '')) {
     http_response_code(403);
@@ -53,7 +56,7 @@ if ($uploadErr !== UPLOAD_ERR_OK || $tmpPath === '' || !is_uploaded_file($tmpPat
     exit;
 }
 
-// Magic-byte PDF check
+// Magic-byte & MIME PDF check
 $fh = @fopen($tmpPath, 'rb');
 $header = $fh ? fread($fh, 5) : '';
 if ($fh) {
@@ -63,6 +66,14 @@ if ($header !== '%PDF-') {
     http_response_code(400);
     echo json_encode(['ok' => false, 'error' => 'Uploaded file is not a valid PDF document.']);
     exit;
+}
+if (function_exists('mime_content_type')) {
+    $mime = (string) (@mime_content_type($tmpPath) ?: '');
+    if ($mime !== '' && !str_contains($mime, 'pdf') && $mime !== 'application/octet-stream') {
+        http_response_code(400);
+        echo json_encode(['ok' => false, 'error' => 'Uploaded file MIME type is not a valid PDF document.']);
+        exit;
+    }
 }
 
 $tStart = microtime(true);
@@ -80,27 +91,36 @@ $authorsList = isset($meta['authors_list']) && is_array($meta['authors_list'])
     ? array_values(array_filter(array_map('trim', $meta['authors_list']), static fn(string $a): bool => $a !== ''))
     : pdf_split_authors_string((string) ($meta['authors'] ?? ''));
 
-// Cache extracted full text by SHA-256 + random token so study-save.php can skip re-extracting
+// Cache extracted full text inside app-private uploads/.extract_cache (0700/0600, blocked by .htaccess)
 $extractToken = '';
 try {
+    $cacheDir = UPLOAD_DIR . '/.extract_cache';
+    if (!is_dir($cacheDir)) {
+        @mkdir($cacheDir, 0700, true);
+    }
     // Cleanup stale cache files (> 1 hour old)
-    foreach (glob(sys_get_temp_dir() . '/sl_extract_*.json') ?: [] as $oldCache) {
+    foreach (glob($cacheDir . '/sl_extract_*.json') ?: [] as $oldCache) {
         if ((time() - (@filemtime($oldCache) ?: 0)) > 3600) {
             @unlink($oldCache);
         }
     }
     $sha256 = @hash_file('sha256', $tmpPath) ?: '';
-    if ($sha256 !== '') {
+    if ($sha256 !== '' && is_dir($cacheDir) && is_writable($cacheDir)) {
         $extractToken = bin2hex(random_bytes(16));
-        $cachePath = sys_get_temp_dir() . '/sl_extract_' . $extractToken . '.json';
-        @file_put_contents($cachePath, json_encode([
+        $cachePath = $cacheDir . '/sl_extract_' . $extractToken . '.json';
+        $payload = json_encode([
             'sha256'            => $sha256,
             'user_id'           => (int) $admin['id'],
             'extraction_method' => (string) ($result['extraction_method'] ?? 'digital'),
             'text'              => (string) ($result['text'] ?? ''),
             'metadata'          => $meta,
             'created_at'        => time(),
-        ], JSON_UNESCAPED_UNICODE));
+        ], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+        if ($payload !== false && @file_put_contents($cachePath, $payload, LOCK_EX) !== false) {
+            @chmod($cachePath, 0600);
+        } else {
+            $extractToken = '';
+        }
     }
 } catch (Throwable $ignore) {
     $extractToken = '';
@@ -134,4 +154,4 @@ echo json_encode([
         'missing_fields'  => $meta['missing_fields'] ?? [],
     ],
     'text_preview'          => mb_substr((string) ($result['text'] ?? ''), 0, 600),
-], JSON_UNESCAPED_UNICODE);
+], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);

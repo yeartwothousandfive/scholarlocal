@@ -105,6 +105,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 
     if ($postAction === 'edit_profile') {
+        if ($isTargetSuper && !$isSelf) {
+            header('Location: ' . url('admin/user-activity.php?id=' . $targetUserId . '&notice=action_denied'));
+            exit;
+        }
         $newFirst = trim((string) ($_POST['first_name'] ?? ''));
         $newMiddle = trim((string) ($_POST['middle_name'] ?? ''));
         $newLast = trim((string) ($_POST['last_name'] ?? ''));
@@ -127,8 +131,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             exit;
         }
 
-        $dup = $pdo->prepare('SELECT id FROM users WHERE (email = ? OR student_id = ?) AND id != ? LIMIT 1');
-        $dup->execute([$newEmail, $newStudentId, $targetUserId]);
+        $dup = $pdo->prepare('SELECT id FROM users WHERE (email = ? OR secondary_email = ? OR student_id = ?) AND id != ? LIMIT 1');
+        $dup->execute([$newEmail, $newEmail, $newStudentId, $targetUserId]);
         if ($dup->fetch()) {
             header('Location: ' . url('admin/user-activity.php?id=' . $targetUserId . '&notice=profile_conflict'));
             exit;
@@ -238,6 +242,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         try {
             $pdo->prepare('DELETE FROM download_requests WHERE user_id = ?')->execute([$targetUserId]);
             $pdo->prepare('DELETE FROM role_change_logs WHERE user_id = ?')->execute([$targetUserId]);
+            $pdo->prepare('UPDATE role_change_logs SET changed_by = NULL WHERE changed_by = ?')->execute([$targetUserId]);
             $pdo->prepare('DELETE FROM profile_change_requests WHERE user_id = ?')->execute([$targetUserId]);
             $pdo->prepare('UPDATE profile_change_requests SET reviewed_by = NULL WHERE reviewed_by = ?')->execute([$targetUserId]);
             $pdo->prepare('UPDATE studies SET created_by = NULL WHERE created_by = ?')->execute([$targetUserId]);
@@ -261,17 +266,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             exit;
         }
 
+        // Pseudonymize deleted user PII in audit log per RA 10173 data minimization
         log_audit(
             (int) $admin['id'],
             'USER_DELETED',
             'user',
             $targetUserId,
             sprintf(
-                'Deleted %s account: %s (%s, %s)',
+                'Deleted %s account #%d (%s)',
                 role_label((string) $targetUser['role']),
-                (string) $targetUser['full_name'],
-                (string) $targetUser['email'],
-                (string) $targetUser['student_id']
+                $targetUserId,
+                mask_email((string) $targetUser['email'])
             )
         );
         header('Location: ' . url('admin/index.php?section=users&notice=user_deleted'));
@@ -328,7 +333,7 @@ $riskLabel = match ($riskLevel) {
     <aside class="admin-sidebar" id="adminSidebar" aria-label="Administration sidebar">
         <div class="admin-sidebar-top">
             <a class="admin-brand" href="<?= e(url('index.php')) ?>">
-                <img class="seal" src="<?= e(url('assets/images/scholarlocal-logo.png')) ?>" alt="ScholarLocal logo" width="48" height="48">
+                <img class="seal" src="<?= e(url('assets/images/scholarlocal-logo.png')) ?>" alt="" width="40" height="40">
                 <span>
                     <strong>ScholarLocal</strong>
                     <small>Repository Administration</small>
@@ -351,14 +356,17 @@ $riskLabel = match ($riskLevel) {
             <a href="<?= e(url('admin/index.php?section=audit')) ?>">Audit logs</a>
             <a href="<?= e(url('account.php')) ?>">Account settings</a>
         </nav>
-        <a class="admin-signout" href="<?= e(url('logout.php?token=' . urlencode(csrf_token()))) ?>">Sign out</a>
+        <form method="post" action="<?= e(url('logout.php')) ?>">
+            <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
+            <button class="admin-signout" type="submit" style="width:100%;text-align:left;cursor:pointer;">Sign out</button>
+        </form>
     </aside>
 
     <section class="admin-content" id="main-content">
         <header class="admin-topbar">
             <div class="admin-topbar-left">
                 <button type="button" class="admin-menu-toggle" id="adminDrawerOpen" aria-label="Open navigation menu" aria-controls="adminSidebar" aria-expanded="false">
-                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+                    <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
                 </button>
                 <div>
                     <p class="eyebrow maroon"><a href="<?= e(url('admin/index.php?section=users')) ?>" style="text-decoration:none;">&larr; BACK TO USER MANAGEMENT</a></p>
@@ -600,7 +608,7 @@ $riskLabel = match ($riskLevel) {
             <?php if (!empty($roleHistory)): ?>
                 <div style="margin-top:22px;">
                     <h3 class="subpanel-title">Role Change History</h3>
-                    <div class="admin-table-wrap">
+                    <div class="admin-table-wrap" tabindex="0" role="region" aria-label="Role change history">
                         <table>
                             <thead>
                                 <tr>
@@ -613,7 +621,7 @@ $riskLabel = match ($riskLevel) {
                             <tbody>
                                 <?php foreach ($roleHistory as $rh): ?>
                                     <tr>
-                                        <td><?= e(date('M j, Y g:i A', strtotime((string) $rh['created_at']))) ?></td>
+                                        <td><?= e(scholarlocal_format_manila((string) $rh['created_at'], 'M j, Y g:i A')) ?></td>
                                         <td><strong><?= e(role_label((string) $rh['old_role'])) ?> &rarr; <?= e(role_label((string) $rh['new_role'])) ?></strong></td>
                                         <td><?= e((string) $rh['reason']) ?></td>
                                         <td><?= e((string) ($rh['actor_name'] ?: 'Super Admin')) ?></td>
@@ -638,7 +646,7 @@ $riskLabel = match ($riskLevel) {
                     Export to Excel (.xlsx)
                 </a>
             </div>
-            <div class="admin-table-wrap">
+            <div class="admin-table-wrap" tabindex="0" role="region" aria-label="User activity log">
                 <table>
                     <thead>
                         <tr>
@@ -657,7 +665,7 @@ $riskLabel = match ($riskLevel) {
                             <?php foreach ($activityLogs as $log): ?>
                                 <?php $flagMsg = $anomalyReport['flagged_log_ids'][(int) $log['id']] ?? ''; ?>
                                 <tr class="<?= $flagMsg !== '' ? 'flagged-log-row' : '' ?>">
-                                    <td><?= e(date('M j, Y g:i A', strtotime((string) $log['created_at']))) ?></td>
+                                    <td><?= e(scholarlocal_format_manila((string) $log['created_at'], 'M j, Y g:i A')) ?></td>
                                     <td>
                                         <span class="status <?= $flagMsg !== '' ? 'risk-suspicious' : '' ?>"><?= e($log['action']) ?></span>
                                         <?php if ($flagMsg !== ''): ?>

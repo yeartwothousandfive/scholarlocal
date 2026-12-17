@@ -30,28 +30,28 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $submittedEmail = strtolower(trim((string) ($_POST['email'] ?? '')));
         $password = (string) ($_POST['password'] ?? '');
 
-        $secStmt = $pdo->prepare('SELECT id FROM users WHERE secondary_email = ? LIMIT 1');
-        $secStmt->execute([$submittedEmail]);
-        $isSecondary = (bool) $secStmt->fetch();
+        if ($submittedEmail !== '') {
+            enforce_rate_limit('admin_login_email', 10, 300, null, false, $submittedEmail);
+        }
 
         $stmt = $pdo->prepare('SELECT * FROM users WHERE email = ? LIMIT 1');
         $stmt->execute([$submittedEmail]);
         $found = $stmt->fetch();
 
-        if (!$found && $isSecondary) {
-            $message = 'Secondary emails are for OTP codes and recovery only. Please sign in with your institutional email.';
-        } elseif (!$found || !verify_user_password($pdo, $found, $password)) {
-            if ($found) {
-                log_audit((int) $found['id'], 'ADMIN_LOGIN_FAILED', 'user', (int) $found['id'], 'Incorrect password on Librarian/Admin portal');
-            }
+        if (!$found) {
+            dummy_password_verify($password);
+            $message = 'Invalid Librarian or Super Admin credentials.';
+        } elseif (!verify_user_password($pdo, $found, $password)) {
+            log_audit((int) $found['id'], 'ADMIN_LOGIN_FAILED', 'user', (int) $found['id'], 'Incorrect password on Librarian/Admin portal');
             $message = 'Invalid Librarian or Super Admin credentials.';
         } elseif (!in_array($found['role'], ['admin', 'super_admin'], true)) {
             log_audit((int) $found['id'], 'ADMIN_LOGIN_DENIED', 'user', (int) $found['id'], 'Non-admin role attempted Librarian/Admin portal login');
-            $message = 'This account does not have Librarian or Super Admin privileges.';
+            $message = 'Invalid Librarian or Super Admin credentials.';
         } elseif ($found['account_status'] !== 'active') {
             $message = 'This account is ' . (string) $found['account_status'] . '.';
         } else {
             session_regenerate_id(true);
+            rotate_csrf_token();
             $_SESSION['user_id'] = (int) $found['id'];
             $_SESSION['user_role'] = $found['role'];
             log_audit((int) $found['id'], 'ADMIN_LOGIN', 'user', (int) $found['id'], 'Signed in via Librarian & Admin portal');
@@ -83,7 +83,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     </div>
     <section class="auth-card">
         <a class="auth-brand" href="<?= e(url('index.php')) ?>">
-            <img class="seal" src="<?= e(url('assets/images/scholarlocal-logo.png')) ?>" alt="ScholarLocal logo" width="48" height="48">
+            <img class="seal" src="<?= e(url('assets/images/scholarlocal-logo.png')) ?>" alt="" width="40" height="40">
             <span>
                 <strong>ScholarLocal</strong>
                 <small>Librarian &amp; Admin Portal</small>
@@ -104,13 +104,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     <input name="email" type="email" autocomplete="email" value="<?= e($submittedEmail) ?>" placeholder="repo.admin@pup.edu.ph" required>
                 </div>
             </label>
-            <label>
-                <span class="label-row">
-                    <span>Password</span>
+            <div class="auth-field-group">
+                <div class="label-row">
+                    <label for="adminPasswordInput">Password</label>
                     <a class="inline-forgot-link" href="<?= e(url('forgot-password.php')) ?>">Forgot password?</a>
-                </span>
+                </div>
                 <div class="field">
-                    <input name="password" type="password" autocomplete="current-password" placeholder="Enter password" required>
+                    <input id="adminPasswordInput" name="password" type="password" maxlength="72" autocomplete="current-password" placeholder="Enter password" required>
                     <button type="button" class="toggle-password" aria-label="Show password" aria-pressed="false">
                         <svg class="icon-eye" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                             <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/>
@@ -123,10 +123,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         </svg>
                     </button>
                 </div>
-            </label>
+            </div>
 
             <?php if ($message !== ''): ?>
-                <p class="form-message <?= e($messageType) ?>" role="alert" aria-live="polite"><?= e($message) ?></p>
+                <p class="form-message <?= e($messageType) ?>" role="<?= $messageType === 'error' ? 'alert' : 'status' ?>"><?= e($message) ?></p>
             <?php endif; ?>
 
             <button class="auth-submit" type="submit">Sign in to Admin Dashboard</button>

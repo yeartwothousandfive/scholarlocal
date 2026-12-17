@@ -58,7 +58,15 @@ function issue_user_otp(PDO $pdo, array $user, string $purpose = 'verify_email',
     );
 
     if (!$sent) {
-        $pdo->prepare('UPDATE users SET verify_sent_at = NULL WHERE id = ?')->execute([$userId]);
+        $pdo->prepare(
+            'UPDATE users SET
+                verify_code_hash = NULL,
+                verify_expires_at = NULL,
+                verify_sent_at = NULL,
+                verify_attempts = 0,
+                otp_purpose = NULL
+             WHERE id = ?'
+        )->execute([$userId]);
     }
 
     return $sent;
@@ -91,7 +99,7 @@ function verify_user_otp(PDO $pdo, int $userId, string $code, string $expectedPu
     }
 
     $storedPurpose = (string) ($row['otp_purpose'] ?? '');
-    if ($storedPurpose !== '' && $storedPurpose !== $expectedPurpose) {
+    if ($storedPurpose === '' || $storedPurpose !== $expectedPurpose) {
         return 'expired';
     }
 
@@ -99,27 +107,57 @@ function verify_user_otp(PDO $pdo, int $userId, string $code, string $expectedPu
         return 'locked';
     }
 
-    if (time() > (int) $row['verify_expires_at']) {
+    $now = time();
+    if ($now > (int) $row['verify_expires_at']) {
         return 'expired';
     }
 
-    if (!password_verify($code, (string) $row['verify_code_hash'])) {
-        $pdo->prepare('UPDATE users SET verify_attempts = verify_attempts + 1 WHERE id = ?')->execute([$userId]);
+    $storedHash = (string) $row['verify_code_hash'];
+
+    // Atomically reserve an attempt slot BEFORE running slow bcrypt verification
+    // so concurrent requests cannot race past VERIFY_MAX_ATTEMPTS.
+    $incStmt = $pdo->prepare(
+        'UPDATE users
+         SET verify_attempts = verify_attempts + 1
+         WHERE id = ?
+           AND verify_code_hash = ?
+           AND otp_purpose = ?
+           AND verify_attempts < ?
+           AND verify_expires_at >= ?'
+    );
+    $incStmt->execute([$userId, $storedHash, $expectedPurpose, VERIFY_MAX_ATTEMPTS, $now]);
+    if ($incStmt->rowCount() === 0) {
+        // Re-check why reservation failed (locked vs expired)
+        $recheck = $pdo->prepare('SELECT verify_code_hash, verify_expires_at, verify_attempts, otp_purpose FROM users WHERE id = ? LIMIT 1');
+        $recheck->execute([$userId]);
+        $r = $recheck->fetch();
+        if ($r && (int) ($r['verify_attempts'] ?? 0) >= VERIFY_MAX_ATTEMPTS && (string) ($r['otp_purpose'] ?? '') === $expectedPurpose) {
+            return 'locked';
+        }
+        return 'expired';
+    }
+
+    if (!password_verify($code, $storedHash)) {
         if (function_exists('log_audit')) {
             log_audit($userId, 'OTP_FAILED', 'user', $userId, "Invalid OTP for {$expectedPurpose}");
         }
         return 'wrong';
     }
 
-    $pdo->prepare(
+    // Atomically consume the OTP matching the exact verified hash (prevents concurrent replay)
+    $consumeStmt = $pdo->prepare(
         'UPDATE users SET
             verify_code_hash = NULL,
             verify_expires_at = NULL,
             verify_sent_at = NULL,
             verify_attempts = 0,
             otp_purpose = NULL
-         WHERE id = ?'
-    )->execute([$userId]);
+         WHERE id = ? AND verify_code_hash = ? AND otp_purpose = ?'
+    );
+    $consumeStmt->execute([$userId, $storedHash, $expectedPurpose]);
+    if ($consumeStmt->rowCount() === 0) {
+        return 'expired';
+    }
 
     return 'ok';
 }
@@ -151,7 +189,11 @@ function check_verification_code(PDO $pdo, int $userId, string $code): string
     );
     $upd->execute([$userId]);
 
-    if ($upd->rowCount() === 0) {
+    // Check actual status instead of rowCount() === 0 (MySQL returns 0 when already active)
+    $stCheck = $pdo->prepare('SELECT account_status FROM users WHERE id = ? LIMIT 1');
+    $stCheck->execute([$userId]);
+    $status = (string) ($stCheck->fetchColumn() ?: '');
+    if ($status === '' || $status === 'suspended') {
         return 'suspended';
     }
 

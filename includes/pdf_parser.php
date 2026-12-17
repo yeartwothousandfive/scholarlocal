@@ -281,7 +281,7 @@ function parse_academic_metadata(string $text): array
                     break;
                 }
                 foreach ($aliases as $alias) {
-                    if (str_contains($val, $alias)) {
+                    if (preg_match('/\b' . preg_quote($alias, '/') . '\b/', $val)) {
                         $program = $code;
                         break 2;
                     }
@@ -323,7 +323,7 @@ function parse_academic_metadata(string $text): array
 
     if (empty($authorsList)) {
         $headText = implode("\n", array_slice($lines, 0, 55));
-        if (preg_match('/(?:Presented\s+by|Submitted\s+by|Prepared\s+by|Researchers?|Proponents?|By)\s*:?\s*\n+(.+?)(?:\n\s*\n|\n\s*(?:Diploma|Bachelor|Polytechnic|Institute|Adviser|Advisor|October|November|December|January|February|March|April|May|June|July|August|September|20\d{2}|19\d{2}|ABSTRACT|CHAPTER)\b|$)/is', $headText, $bm)) {
+        if (preg_match('/(?:^|\n)[ \t]*(?:Presented\s+by|Submitted\s+by|Prepared\s+by|Researchers?|Proponents?|By)\s*:?[ \t]*\n+(.+?)(?:\n\s*\n|\n\s*(?:Diploma|Bachelor|Polytechnic|Institute|Adviser|Advisor|October|November|December|January|February|March|April|May|June|July|August|September|20\d{2}|19\d{2}|ABSTRACT|CHAPTER)\b|$)/is', $headText, $bm)) {
             $authorsList = pdf_split_authors_string($bm[1]);
         }
     }
@@ -345,7 +345,7 @@ function parse_academic_metadata(string $text): array
                 break;
             }
             foreach ($aliases as $alias) {
-                if (str_contains($early, $alias)) {
+                if (preg_match('/\b' . preg_quote($alias, '/') . '\b/', $early)) {
                     $program = $code;
                     break 2;
                 }
@@ -437,13 +437,20 @@ function pdf_extract_pure_php(string $filePath): string
     }
 
     $extracted = [];
+    $maxStreamBytes = 2 * 1024 * 1024; // 2 MB cap per stream against FlateDecode decompression bombs
+    $totalDecoded = 0;
+    $maxTotalBytes = 16 * 1024 * 1024;
     if (preg_match_all('/stream\r?\n(.*?)\r?\nendstream/s', $raw, $matches)) {
         foreach ($matches[1] as $stream) {
-            $decoded = @gzuncompress($stream);
-            if ($decoded === false) {
-                $decoded = @gzinflate($stream);
+            if ($totalDecoded >= $maxTotalBytes) {
+                break;
             }
-            $chunk = $decoded !== false ? $decoded : $stream;
+            $decoded = @gzuncompress($stream, $maxStreamBytes);
+            if ($decoded === false) {
+                $decoded = @gzinflate($stream, $maxStreamBytes);
+            }
+            $chunk = $decoded !== false ? $decoded : substr($stream, 0, $maxStreamBytes);
+            $totalDecoded += strlen($chunk);
 
             if (preg_match_all('/\(((?:\\\\.|[^\\\\()])*)\)\s*Tj/s', $chunk, $tj)) {
                 foreach ($tj[1] as $str) {
@@ -473,7 +480,7 @@ function pdf_extract_cli_ocr(string $filePath, ?int $maxPages = null): string
     if (!pdf_shell_exec_available()) {
         return '';
     }
-    $maxPages = $maxPages ?? pdf_ocr_max_pages();
+    $maxPages = max(1, (int) ($maxPages ?? pdf_ocr_max_pages()));
     $pdftoppm = trim((string) @shell_exec('command -v pdftoppm 2>/dev/null'));
     $tesseract = trim((string) @shell_exec('command -v tesseract 2>/dev/null'));
     if ($pdftoppm === '' || $tesseract === '') {
@@ -485,20 +492,26 @@ function pdf_extract_cli_ocr(string $filePath, ?int $maxPages = null): string
         return '';
     }
 
-    $prefix = $tmpDir . '/page';
-    @shell_exec(escapeshellarg($pdftoppm) . ' -png -r 160 -f 1 -l ' . $maxPages . ' ' . escapeshellarg($filePath) . ' ' . escapeshellarg($prefix) . ' 2>/dev/null');
-
-    $pages = glob($tmpDir . '/page-*.png') ?: [];
-    sort($pages);
     $chunks = [];
-    foreach ($pages as $img) {
-        $out = @shell_exec(escapeshellarg($tesseract) . ' ' . escapeshellarg($img) . ' stdout --psm 6 2>/dev/null');
-        if (is_string($out) && trim($out) !== '') {
-            $chunks[] = trim($out);
+    try {
+        $prefix = $tmpDir . '/page';
+        @shell_exec(escapeshellarg($pdftoppm) . ' -png -r 160 -f 1 -l ' . $maxPages . ' -- ' . escapeshellarg($filePath) . ' ' . escapeshellarg($prefix) . ' 2>/dev/null');
+
+        $pages = glob($tmpDir . '/page-*.png') ?: [];
+        natsort($pages);
+        foreach ($pages as $img) {
+            $out = @shell_exec(escapeshellarg($tesseract) . ' ' . escapeshellarg($img) . ' stdout --psm 6 2>/dev/null');
+            if (is_string($out) && trim($out) !== '') {
+                $chunks[] = trim($out);
+            }
+            @unlink($img);
         }
-        @unlink($img);
+    } finally {
+        foreach (glob($tmpDir . '/*') ?: [] as $leftover) {
+            @unlink($leftover);
+        }
+        @rmdir($tmpDir);
     }
-    @rmdir($tmpDir);
 
     return trim(mb_substr(implode("\n\n", $chunks), 0, pdf_max_text_chars()));
 }
@@ -544,7 +557,7 @@ function extract_pdf_with_metadata(string $filePath): array
     if (pdf_shell_exec_available()) {
         $pdftotext = trim((string) @shell_exec('command -v pdftotext 2>/dev/null'));
         if ($pdftotext !== '') {
-            $out = @shell_exec(escapeshellarg($pdftotext) . ' -enc UTF-8 ' . escapeshellarg($filePath) . ' - 2>/dev/null');
+            $out = @shell_exec(escapeshellarg($pdftotext) . ' -enc UTF-8 -- ' . escapeshellarg($filePath) . ' - 2>/dev/null');
             if (is_string($out)) {
                 $text = trim($out);
             }

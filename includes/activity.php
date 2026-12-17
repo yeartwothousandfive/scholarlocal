@@ -70,22 +70,65 @@ function scholarlocal_parse_device_info(?string $userAgent = null): string
 }
 
 /**
- * Fast, non-blocking HTTP GET helper for IP geolocation lookup (1.5s strict timeout).
+ * Parses a database UTC timestamp string (from SQLite or TiDB/MySQL CURRENT_TIMESTAMP)
+ * into a Unix epoch integer, independent of PHP's Asia/Manila display timezone.
+ */
+function scholarlocal_db_timestamp_to_epoch(?string $ts): int
+{
+    $raw = trim((string) $ts);
+    if ($raw === '') {
+        return 0;
+    }
+    try {
+        $dt = new DateTimeImmutable($raw, new DateTimeZone('UTC'));
+        return $dt->getTimestamp();
+    } catch (Throwable $ex) {
+        return strtotime($raw) ?: 0;
+    }
+}
+
+/**
+ * Formats a database UTC timestamp string into Asia/Manila local time.
+ */
+function scholarlocal_format_manila(?string $ts, string $format = 'Y-m-d h:i:s A'): string
+{
+    $epoch = scholarlocal_db_timestamp_to_epoch($ts);
+    if ($epoch <= 0) {
+        return (string) $ts;
+    }
+    try {
+        $dt = (new DateTimeImmutable('@' . $epoch))->setTimezone(new DateTimeZone('Asia/Manila'));
+        return $dt->format($format);
+    } catch (Throwable $ex) {
+        return date($format, $epoch);
+    }
+}
+
+/**
+ * Fast, HTTPS-only HTTP GET helper for IP geolocation lookup (1.5s strict timeout).
  */
 function scholarlocal_geo_http_get(string $url): ?array
 {
+    if (!str_starts_with(strtolower($url), 'https://')) {
+        return null;
+    }
+
     $raw = false;
     if (function_exists('curl_init')) {
         $ch = @curl_init($url);
         if ($ch !== false) {
             curl_setopt_array($ch, [
-                CURLOPT_RETURNTRANSFER => true,
-                CURLOPT_FOLLOWLOCATION => true,
-                CURLOPT_CONNECTTIMEOUT_MS => 2000,
-                CURLOPT_TIMEOUT_MS     => 3200,
-                CURLOPT_USERAGENT      => 'ScholarLocal/1.3 (PUP-ITECH)',
-                CURLOPT_HTTPHEADER     => ['Accept: application/json'],
-                CURLOPT_SSL_VERIFYPEER => true,
+                CURLOPT_RETURNTRANSFER  => true,
+                CURLOPT_FOLLOWLOCATION  => true,
+                CURLOPT_MAXREDIRS       => 2,
+                CURLOPT_PROTOCOLS       => CURLPROTO_HTTPS,
+                CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTPS,
+                CURLOPT_CONNECTTIMEOUT_MS => 1000,
+                CURLOPT_TIMEOUT_MS      => 1500,
+                CURLOPT_USERAGENT       => 'ScholarLocal/1.3 (PUP-ITECH)',
+                CURLOPT_HTTPHEADER      => ['Accept: application/json'],
+                CURLOPT_SSL_VERIFYPEER  => true,
+                CURLOPT_SSL_VERIFYHOST  => 2,
             ]);
             $raw = @curl_exec($ch);
             $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
@@ -94,14 +137,18 @@ function scholarlocal_geo_http_get(string $url): ?array
                 $raw = false;
             }
         }
-    }
-
-    if (!is_string($raw) || $raw === '') {
+    } else {
         $ctx = stream_context_create([
             'http' => [
-                'method'  => 'GET',
-                'timeout' => 3.0,
-                'header'  => "User-Agent: ScholarLocal/1.3 (PUP-ITECH)\r\nAccept: application/json\r\n",
+                'method'          => 'GET',
+                'timeout'         => 1.5,
+                'follow_location' => 1,
+                'max_redirects'   => 2,
+                'header'          => "User-Agent: ScholarLocal/1.3 (PUP-ITECH)\r\nAccept: application/json\r\n",
+            ],
+            'ssl' => [
+                'verify_peer'      => true,
+                'verify_peer_name' => true,
             ],
         ]);
         $raw = @file_get_contents($url, false, $ctx);
@@ -206,7 +253,7 @@ function scholarlocal_lookup_ip_geo(string $ip): string
             $cached = $stmt->fetch();
             if ($cached && !empty($cached['location'])) {
                 $cachedLoc = (string) $cached['location'];
-                $age = time() - (strtotime((string) $cached['updated_at']) ?: 0);
+                $age = time() - scholarlocal_db_timestamp_to_epoch((string) $cached['updated_at']);
                 if ($age < 86400 * 7 && !scholarlocal_is_incomplete_location($cachedLoc)) {
                     $memCache[$ip] = $cachedLoc;
                     return $memCache[$ip];
@@ -236,7 +283,7 @@ function scholarlocal_lookup_ip_geo(string $ip): string
         return false;
     };
 
-    // Optional ipinfo.io token if configured on Render
+    // Optional ipinfo.io token if configured on Render (HTTPS)
     $ipinfoToken = trim((string) getenv('IPINFO_TOKEN'));
     if ($ipinfoToken !== '') {
         $data = scholarlocal_geo_http_get("https://ipinfo.io/{$encodedIp}?token=" . rawurlencode($ipinfoToken));
@@ -263,20 +310,7 @@ function scholarlocal_lookup_ip_geo(string $ip): string
         }
     }
 
-    // Provider 2: ip-api.com (keyless, returns city + regionName)
-    if ($resolved === '') {
-        $data = scholarlocal_geo_http_get("http://ip-api.com/json/{$encodedIp}?fields=status,city,regionName,country");
-        if (is_array($data) && ($data['status'] ?? '') === 'success') {
-            $cand = scholarlocal_format_city_province(
-                (string) ($data['city'] ?? ''),
-                (string) ($data['regionName'] ?? ''),
-                (string) ($data['country'] ?? '')
-            );
-            $acceptCandidate($cand);
-        }
-    }
-
-    // Provider 3: get.geojs.io (HTTPS, keyless, returns city + region)
+    // Provider 2: get.geojs.io (HTTPS, keyless fallback, returns city + region)
     if ($resolved === '') {
         $data = scholarlocal_geo_http_get("https://get.geojs.io/v1/ip/geo/{$encodedIp}.json");
         if (is_array($data) && (!empty($data['city']) || !empty($data['region']))) {
@@ -284,19 +318,6 @@ function scholarlocal_lookup_ip_geo(string $ip): string
                 (string) ($data['city'] ?? ''),
                 (string) ($data['region'] ?? ''),
                 (string) ($data['country'] ?? '')
-            );
-            $acceptCandidate($cand);
-        }
-    }
-
-    // Provider 4: ipapi.co (HTTPS, keyless fallback)
-    if ($resolved === '') {
-        $data = scholarlocal_geo_http_get("https://ipapi.co/{$encodedIp}/json/");
-        if (is_array($data) && empty($data['error'])) {
-            $cand = scholarlocal_format_city_province(
-                (string) ($data['city'] ?? ''),
-                (string) ($data['region'] ?? ''),
-                (string) ($data['country_name'] ?? ($data['country'] ?? ''))
             );
             $acceptCandidate($cand);
         }
@@ -334,21 +355,20 @@ function scholarlocal_resolve_location(?string $ip = null, bool $allowRemoteLook
 
     $headerFallbackCountry = '';
 
-    // Check reverse-proxy geolocation headers first (zero latency, only when resolving current request IP)
+    // Check reverse-proxy geolocation headers first ONLY when behind a trusted proxy (Render/Cloudflare)
     $currentIp = function_exists('scholarlocal_client_ip') ? scholarlocal_client_ip() : '127.0.0.1';
-    if ($ip === $currentIp) {
+    $trustedProxy = function_exists('scholarlocal_is_trusted_proxy') ? scholarlocal_is_trusted_proxy() : false;
+    if ($trustedProxy && $ip === $currentIp) {
         $city = trim((string) (
             $_SERVER['HTTP_CF_IPCITY']
             ?? $_SERVER['HTTP_X_VERCEL_IP_CITY']
             ?? $_SERVER['HTTP_CLOUDFRONT_VIEWER_CITY']
-            ?? $_SERVER['HTTP_X_GEO_CITY']
             ?? ''
         ));
         $region = trim((string) (
             $_SERVER['HTTP_CF_REGION']
             ?? $_SERVER['HTTP_X_VERCEL_IP_COUNTRY_REGION']
             ?? $_SERVER['HTTP_CLOUDFRONT_VIEWER_COUNTRY_REGION_NAME']
-            ?? $_SERVER['HTTP_X_GEO_REGION']
             ?? ''
         ));
         $country = trim((string) (
@@ -356,7 +376,6 @@ function scholarlocal_resolve_location(?string $ip = null, bool $allowRemoteLook
             ?? $_SERVER['HTTP_X_VERCEL_IP_COUNTRY']
             ?? $_SERVER['HTTP_CLOUDFRONT_VIEWER_COUNTRY_NAME']
             ?? $_SERVER['HTTP_CLOUDFRONT_VIEWER_COUNTRY']
-            ?? $_SERVER['HTTP_X_GEO_COUNTRY']
             ?? ''
         ));
 
@@ -393,17 +412,16 @@ function scholarlocal_resolve_location(?string $ip = null, bool $allowRemoteLook
 }
 
 /**
- * Enriches legacy or country-only audit_logs rows (e.g., "PH", "Philippines", "External Network",
- * "Unknown") for public IPs (capped per request to stay fast) and persists the resolved City, Province.
+ * Enriches incomplete audit_logs locations in-memory for display/export (capped so
+ * requests never block) without mutating immutable historical audit_logs rows.
  *
  * @param array<int, array<string, mixed>> $logs
  */
-function scholarlocal_enrich_log_locations(PDO $pdo, array &$logs, int $maxRemoteLookups = 8): void
+function scholarlocal_enrich_log_locations(PDO $pdo, array &$logs, int $maxRemoteLookups = 4): void
 {
+    $maxRemoteLookups = max(0, min(4, $maxRemoteLookups));
     $lookups = 0;
     $resolvedByIp = [];
-    $updatedPairs = [];
-    $updStmt = null;
 
     foreach ($logs as &$log) {
         $loc = trim((string) ($log['location'] ?? ''));
@@ -426,18 +444,6 @@ function scholarlocal_enrich_log_locations(PDO $pdo, array &$logs, int $maxRemot
         $newLoc = $resolvedByIp[$ip];
         if ($newLoc !== '' && $newLoc !== 'External Network' && !scholarlocal_is_incomplete_location($newLoc)) {
             $log['location'] = $newLoc;
-            $pairKey = $ip . '|' . $loc;
-            if (!isset($updatedPairs[$pairKey])) {
-                $updatedPairs[$pairKey] = true;
-                try {
-                    if ($updStmt === null) {
-                        $updStmt = $pdo->prepare('UPDATE audit_logs SET location = ? WHERE ip_address = ? AND location = ?');
-                    }
-                    $updStmt->execute([$newLoc, $ip, $loc]);
-                } catch (Throwable $ex) {
-                    // Non-fatal backfill
-                }
-            }
         }
     }
     unset($log);
@@ -504,7 +510,7 @@ function analyze_user_unusual_activity(array $logs, int $targetUserId = 0, int $
     // Collect historical baseline (>24h ago) IPs to detect brand-new IPs
     $knownIps = [];
     foreach ($logs as $log) {
-        $ts = strtotime((string) ($log['created_at'] ?? '')) ?: 0;
+        $ts = scholarlocal_db_timestamp_to_epoch((string) ($log['created_at'] ?? ''));
         $ip = (string) ($log['ip_address'] ?? '');
         if ($ts > 0 && $ts < $last24h && $ip !== '') {
             $knownIps[$ip] = true;
@@ -514,14 +520,17 @@ function analyze_user_unusual_activity(array $logs, int $targetUserId = 0, int $
     $prevTs = null;
     $prevIp = null;
     $rapidIpSwitchDetected = false;
+    $manilaTz = new DateTimeZone('Asia/Manila');
 
     foreach ($logs as $log) {
         $id = (int) ($log['id'] ?? 0);
+        $logUserId = (int) ($log['user_id'] ?? 0);
         $action = strtoupper((string) ($log['action'] ?? ''));
         $ip = (string) ($log['ip_address'] ?? '');
         $loc = (string) ($log['location'] ?? 'Unknown');
         $dev = (string) ($log['device_info'] ?? 'Unknown Device');
-        $ts = strtotime((string) ($log['created_at'] ?? '')) ?: 0;
+        $ts = scholarlocal_db_timestamp_to_epoch((string) ($log['created_at'] ?? ''));
+        $isUnauthFailure = in_array($action, ['LOGIN_FAILED', 'ADMIN_LOGIN_FAILED', 'OTP_FAILED'], true);
 
         if ($ts >= $last7d && $action === 'RATE_LIMIT_EXCEEDED') {
             $rateLimitHits7d[] = $id;
@@ -529,38 +538,42 @@ function analyze_user_unusual_activity(array $logs, int $targetUserId = 0, int $
         }
 
         if ($ts >= $last24h) {
-            if (in_array($action, ['LOGIN_FAILED', 'ADMIN_LOGIN_FAILED', 'OTP_FAILED'], true)) {
+            if ($isUnauthFailure) {
                 $failedLoginsRecent[] = ['id' => $id, 'ts' => $ts];
                 $flaggedLogIds[$id] = 'Failed authentication attempt';
             }
 
-            if ($ip !== '' && $ip !== '127.0.0.1' && $ip !== '::1') {
-                $ips24h[$ip] = true;
+            // Exclude unauthenticated failed-login probes from IP/location/device velocity rules
+            // so external attackers cannot false-flag a user as Suspicious via rapid probes.
+            if (!$isUnauthFailure && ($targetUserId === 0 || $logUserId === $targetUserId)) {
+                if ($ip !== '' && $ip !== '127.0.0.1' && $ip !== '::1') {
+                    $ips24h[$ip] = true;
+                }
+
+                if (
+                    $loc !== ''
+                    && !in_array($loc, ['Unknown', 'External Network', 'Localhost (Loopback)', 'Private / Campus LAN'], true)
+                ) {
+                    $locations24h[$loc] = true;
+                }
+
+                if ($dev !== '' && $dev !== 'Unknown Device') {
+                    $devices24h[$dev] = true;
+                }
+
+                // Detect rapid IP switch within 10 minutes
+                if ($prevTs !== null && $prevIp !== null && $ip !== '' && $ip !== $prevIp && abs($prevTs - $ts) <= 600) {
+                    $rapidIpSwitchDetected = true;
+                    $flaggedLogIds[$id] = 'Rapid IP change within 10 minutes';
+                }
+                if ($ip !== '') {
+                    $prevTs = $ts;
+                    $prevIp = $ip;
+                }
             }
 
-            if (
-                $loc !== ''
-                && !in_array($loc, ['Unknown', 'External Network', 'Localhost (Loopback)', 'Private / Campus LAN'], true)
-            ) {
-                $locations24h[$loc] = true;
-            }
-
-            if ($dev !== '' && $dev !== 'Unknown Device') {
-                $devices24h[$dev] = true;
-            }
-
-            // Detect rapid IP switch within 10 minutes
-            if ($prevTs !== null && $prevIp !== null && $ip !== '' && $ip !== $prevIp && abs($prevTs - $ts) <= 600) {
-                $rapidIpSwitchDetected = true;
-                $flaggedLogIds[$id] = 'Rapid IP change within 10 minutes';
-            }
-            if ($ip !== '') {
-                $prevTs = $ts;
-                $prevIp = $ip;
-            }
-
-            // Off-hours login/security action (01:00 - 04:59 Manila) from an unrecognized IP
-            $hour = (int) date('G', $ts);
+            // Off-hours login/security action (01:00 - 04:59 Asia/Manila) from an unrecognized IP
+            $hour = $ts > 0 ? (int) (new DateTimeImmutable('@' . $ts))->setTimezone($manilaTz)->format('G') : -1;
             if (
                 $hour >= 1 && $hour <= 4
                 && in_array($action, ['USER_LOGIN', 'ADMIN_LOGIN', 'PASSWORD_RESET', 'PASSWORD_CHANGED', 'SECONDARY_EMAIL_UPDATED'], true)
@@ -728,38 +741,41 @@ function batch_user_risk_summaries(PDO $pdo, array $userIds): array
         return $result;
     }
 
-    $cutoff = date('Y-m-d H:i:s', time() - (86400 * 7));
-    $placeholders = implode(',', array_fill(0, count($userIds), '?'));
-    $sql = "SELECT id, user_id, action, target_type, target_id, details, ip_address, location, device_info, created_at
-            FROM audit_logs
-            WHERE created_at >= ?
-              AND (user_id IN ({$placeholders}) OR (target_type = 'user' AND target_id IN ({$placeholders})))
-            ORDER BY id DESC";
-    $params = array_merge([$cutoff], array_values($userIds), array_values($userIds));
-    $stmt = $pdo->prepare($sql);
-    $stmt->execute($params);
-    $rows = $stmt->fetchAll();
-
+    // DB created_at is stored in UTC
+    $cutoff = gmdate('Y-m-d H:i:s', time() - (86400 * 7));
     $grouped = [];
-    foreach ($rows as $row) {
-        $uid = (int) ($row['user_id'] ?? 0);
-        $tid = ((string) ($row['target_type'] ?? '') === 'user') ? (int) ($row['target_id'] ?? 0) : 0;
-        if ($uid > 0 && isset($result[$uid])) {
-            $grouped[$uid][] = $row;
-        } elseif ($uid === 0 && $tid > 0 && isset($result[$tid])) {
-            $grouped[$tid][] = $row;
-        }
-    }
-
     $ignoredMap = [];
-    try {
-        $ignStmt = $pdo->prepare("SELECT id, anomaly_ignored_before_id FROM users WHERE id IN ({$placeholders})");
-        $ignStmt->execute(array_values($userIds));
-        foreach ($ignStmt->fetchAll() as $iRow) {
-            $ignoredMap[(int) $iRow['id']] = (int) ($iRow['anomaly_ignored_before_id'] ?? 0);
+
+    // Chunk userIds in batches of 200 so SQLite/MySQL parameter limits are never exceeded
+    foreach (array_chunk(array_values(array_map('intval', $userIds)), 200) as $chunk) {
+        $placeholders = implode(',', array_fill(0, count($chunk), '?'));
+        $sql = "SELECT id, user_id, action, target_type, target_id, details, ip_address, location, device_info, created_at
+                FROM audit_logs
+                WHERE created_at >= ?
+                  AND (user_id IN ({$placeholders}) OR (target_type = 'user' AND target_id IN ({$placeholders})))
+                ORDER BY id DESC";
+        $params = array_merge([$cutoff], $chunk, $chunk);
+        $stmt = $pdo->prepare($sql);
+        $stmt->execute($params);
+        foreach ($stmt->fetchAll() as $row) {
+            $uid = (int) ($row['user_id'] ?? 0);
+            $tid = ((string) ($row['target_type'] ?? '') === 'user') ? (int) ($row['target_id'] ?? 0) : 0;
+            if ($uid > 0 && isset($result[$uid])) {
+                $grouped[$uid][] = $row;
+            } elseif ($uid === 0 && $tid > 0 && isset($result[$tid])) {
+                $grouped[$tid][] = $row;
+            }
         }
-    } catch (Throwable $ex) {
-        // Column not migrated yet; default to 0
+
+        try {
+            $ignStmt = $pdo->prepare("SELECT id, anomaly_ignored_before_id FROM users WHERE id IN ({$placeholders})");
+            $ignStmt->execute($chunk);
+            foreach ($ignStmt->fetchAll() as $iRow) {
+                $ignoredMap[(int) $iRow['id']] = (int) ($iRow['anomaly_ignored_before_id'] ?? 0);
+            }
+        } catch (Throwable $ex) {
+            // Column not migrated yet; default to 0
+        }
     }
 
     foreach ($grouped as $uid => $userLogs) {

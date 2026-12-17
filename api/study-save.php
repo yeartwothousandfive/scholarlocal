@@ -130,16 +130,19 @@ if (isset($_FILES['pdf_file']) && (int) ($_FILES['pdf_file']['error'] ?? UPLOAD_
         exit;
     }
 
-    // Reuse cached extraction from api/extract-pdf.php if SHA-256 matches (avoids double extraction/OCR)
+    // Reuse cached extraction from api/extract-pdf.php if SHA-256, owner, and TTL match
     $parsed = null;
     if (strlen($extractToken) === 32) {
-        $cachePath = sys_get_temp_dir() . '/sl_extract_' . $extractToken . '.json';
-        if (is_file($cachePath) && is_readable($cachePath)) {
+        $cachePath = UPLOAD_DIR . '/.extract_cache/sl_extract_' . $extractToken . '.json';
+        if (is_file($cachePath) && !is_link($cachePath) && is_readable($cachePath)) {
             $cachedRaw = @file_get_contents($cachePath);
             $cached = is_string($cachedRaw) ? json_decode($cachedRaw, true) : null;
             $sha256 = @hash_file('sha256', $_FILES['pdf_file']['tmp_name']) ?: '';
+            $createdAt = (int) ($cached['created_at'] ?? 0);
+            $isFresh = $createdAt > 0 && (time() - $createdAt) <= 3600;
             if (
                 is_array($cached)
+                && $isFresh
                 && !empty($cached['sha256'])
                 && $sha256 !== ''
                 && hash_equals((string) $cached['sha256'], $sha256)
@@ -151,8 +154,8 @@ if (isset($_FILES['pdf_file']) && (int) ($_FILES['pdf_file']['error'] ?? UPLOAD_
                     'text'              => (string) ($cached['text'] ?? ''),
                     'metadata'          => is_array($cached['metadata'] ?? null) ? $cached['metadata'] : [],
                 ];
+                @unlink($cachePath);
             }
-            @unlink($cachePath);
         }
     }
 
@@ -193,9 +196,10 @@ if (!in_array($extractionMethod, ['digital', 'ocr', 'manual', 'none'], true)) {
     $extractionMethod = 'manual';
 }
 
-$title = mb_substr($title, 0, 255);
-$authors = mb_substr($authors, 0, 500);
-$keywords = mb_substr($keywords, 0, 500);
+$title = mb_substr($title, 0, 255, 'UTF-8');
+$authors = mb_substr($authors, 0, 500, 'UTF-8');
+$keywords = mb_substr($keywords, 0, 500, 'UTF-8');
+$abstract = mb_substr($abstract, 0, 15000, 'UTF-8');
 
 if ($program === '') {
     $program = 'DIT';
@@ -212,55 +216,75 @@ $slug = $existing
     ? (string) $existing['slug']
     : (substr($slugBase ?: 'study', 0, 120) . '-' . substr(bin2hex(random_bytes(3)), 0, 6));
 
+$safeSlug = preg_replace('/[^a-zA-Z0-9_-]/', '-', $slug) ?: 'study';
+$oldPathToDelete = null;
+$newlyMovedDest = null;
+
 if ($uploadedTmpDest !== null) {
     if (!is_dir(UPLOAD_DIR)) {
         mkdir(UPLOAD_DIR, 0755, true);
     }
-    $oldPath = ($existing && !empty($existing['pdf_filename']))
-        ? UPLOAD_DIR . '/' . basename((string) $existing['pdf_filename'])
-        : null;
-    $pdfFilename = $slug . '.pdf';
+    if ($existing && !empty($existing['pdf_filename'])) {
+        $oldPathToDelete = UPLOAD_DIR . '/' . basename((string) $existing['pdf_filename']);
+    }
+    // Use a unique filename so replacing a PDF never destroys the previous file before DB commit
+    $pdfFilename = $safeSlug . '-' . bin2hex(random_bytes(4)) . '.pdf';
     $dest = UPLOAD_DIR . '/' . $pdfFilename;
     if (!move_uploaded_file($uploadedTmpDest, $dest)) {
         $editSuffix = $studyId > 0 ? '&edit=' . $studyId : '';
         header('Location: ' . url('admin/index.php?section=repository' . $editSuffix . '&notice=pdf_invalid'));
         exit;
     }
-    if ($oldPath !== null && $oldPath !== $dest && is_file($oldPath) && is_writable($oldPath)) {
-        @unlink($oldPath);
-    }
+    $newlyMovedDest = $dest;
     $fileStatus = 'available';
 }
 
 $reviewRequired = is_setting_enabled('submission_review_required', true);
+$existingStatus = $existing ? (string) $existing['review_status'] : 'pending';
 if (in_array($requestedStatus, ['approved', 'pending', 'revision'], true)) {
-    $reviewStatus = (!is_super_admin($admin) && $reviewRequired && $studyId === 0) ? 'pending' : $requestedStatus;
+    if (!is_super_admin($admin) && $reviewRequired && $requestedStatus === 'approved' && $existingStatus !== 'approved') {
+        $reviewStatus = 'pending';
+    } else {
+        $reviewStatus = $requestedStatus;
+    }
 } else {
-    $reviewStatus = (!is_super_admin($admin) && $reviewRequired && $studyId === 0) ? 'pending' : 'approved';
+    $reviewStatus = (!is_super_admin($admin) && $reviewRequired && $existingStatus !== 'approved') ? 'pending' : 'approved';
 }
 
 $clampedYear = max(1904, min(2100, $year));
 
 if ($existing) {
-    $stmt = $pdo->prepare(
-        'UPDATE studies
-         SET title = ?, authors = ?, year = ?, program = ?, abstract = ?, keywords = ?, extracted_text = ?, extraction_method = ?, pdf_filename = ?, file_status = ?, review_status = ?, updated_at = CURRENT_TIMESTAMP
-         WHERE id = ?'
-    );
-    $stmt->execute([
-        $title,
-        $authors,
-        $clampedYear,
-        $program,
-        $abstract,
-        $keywords,
-        $extractedText,
-        $extractionMethod,
-        $pdfFilename,
-        $fileStatus,
-        $reviewStatus,
-        $studyId,
-    ]);
+    try {
+        $stmt = $pdo->prepare(
+            'UPDATE studies
+             SET title = ?, authors = ?, year = ?, program = ?, abstract = ?, keywords = ?, extracted_text = ?, extraction_method = ?, pdf_filename = ?, file_status = ?, review_status = ?, updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?'
+        );
+        $stmt->execute([
+            $title,
+            $authors,
+            $clampedYear,
+            $program,
+            $abstract,
+            $keywords,
+            $extractedText,
+            $extractionMethod,
+            $pdfFilename,
+            $fileStatus,
+            $reviewStatus,
+            $studyId,
+        ]);
+    } catch (Throwable $ex) {
+        if ($newlyMovedDest !== null && is_file($newlyMovedDest)) {
+            @unlink($newlyMovedDest);
+        }
+        error_log('[ScholarLocal Study Update Error] ' . $ex->getMessage());
+        header('Location: ' . url('admin/index.php?section=repository&edit=' . $studyId . '&notice=invalid'));
+        exit;
+    }
+    if ($oldPathToDelete !== null && $oldPathToDelete !== $newlyMovedDest && is_file($oldPathToDelete) && is_writable($oldPathToDelete)) {
+        @unlink($oldPathToDelete);
+    }
     $savedRow = [
         'id'             => $studyId,
         'title'          => $title,
@@ -281,25 +305,34 @@ if ($existing) {
     exit;
 }
 
-$stmt = $pdo->prepare(
-    'INSERT INTO studies (slug, title, authors, year, department, program, abstract, keywords, extracted_text, extraction_method, pdf_filename, file_status, review_status, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-);
-$stmt->execute([
-    $slug,
-    $title,
-    $authors,
-    $clampedYear,
-    'PUP Institute of Technology',
-    $program,
-    $abstract,
-    $keywords,
-    $extractedText,
-    $extractionMethod,
-    $pdfFilename,
-    $fileStatus,
-    $reviewStatus,
-    (int) $admin['id'],
-]);
+try {
+    $stmt = $pdo->prepare(
+        'INSERT INTO studies (slug, title, authors, year, department, program, abstract, keywords, extracted_text, extraction_method, pdf_filename, file_status, review_status, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    );
+    $stmt->execute([
+        $slug,
+        $title,
+        $authors,
+        $clampedYear,
+        'PUP Institute of Technology',
+        $program,
+        $abstract,
+        $keywords,
+        $extractedText,
+        $extractionMethod,
+        $pdfFilename,
+        $fileStatus,
+        $reviewStatus,
+        (int) $admin['id'],
+    ]);
+} catch (Throwable $ex) {
+    if ($newlyMovedDest !== null && is_file($newlyMovedDest)) {
+        @unlink($newlyMovedDest);
+    }
+    error_log('[ScholarLocal Study Insert Error] ' . $ex->getMessage());
+    header('Location: ' . url('admin/index.php?section=repository&notice=invalid'));
+    exit;
+}
 
 $newId = (int) $pdo->lastInsertId();
 $savedRow = [

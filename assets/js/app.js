@@ -50,13 +50,20 @@ document.addEventListener('DOMContentLoaded', () => {
   };
   window.ScholarLocalLoader = loader;
 
+  const origBtnNodes = new WeakMap();
+
   const setButtonLoading = (btn, customLabel = '') => {
     if (!btn || btn.dataset.slLoading === '1') return;
     btn.dataset.slLoading = '1';
-    btn.dataset.slOrigHtml = btn.innerHTML;
+    origBtnNodes.set(btn, Array.from(btn.childNodes));
     btn.classList.add('is-loading');
     const label = customLabel || btn.getAttribute('data-loading-label') || btn.textContent.trim() || 'Working...';
-    btn.innerHTML = `<span class="sl-btn-spinner" aria-hidden="true"></span><span>${label}</span>`;
+    const spinner = document.createElement('span');
+    spinner.className = 'sl-btn-spinner';
+    spinner.setAttribute('aria-hidden', 'true');
+    const labelSpan = document.createElement('span');
+    labelSpan.textContent = label;
+    btn.replaceChildren(spinner, labelSpan);
     // Defer disabling by 1 tick so form submission still includes button name/value
     setTimeout(() => {
       btn.disabled = true;
@@ -66,8 +73,10 @@ document.addEventListener('DOMContentLoaded', () => {
   const resetAllLoadingStates = () => {
     loader.done();
     document.querySelectorAll('[data-sl-loading="1"]').forEach((btn) => {
-      if (btn.dataset.slOrigHtml !== undefined) {
-        btn.innerHTML = btn.dataset.slOrigHtml;
+      const saved = origBtnNodes.get(btn);
+      if (saved) {
+        btn.replaceChildren(...saved);
+        origBtnNodes.delete(btn);
       }
       btn.disabled = false;
       btn.classList.remove('is-loading');
@@ -130,7 +139,26 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  // 1. Auto-submit filter checkboxes on browse.php + mobile filter toggle
+  // 1. Auto-submit filter checkboxes/sort on browse.php, mobile filter toggle & TomSelect init
+  if (typeof window.TomSelect !== 'undefined') {
+    document.querySelectorAll('select.fancy-select').forEach((el) => {
+      new window.TomSelect(el, {
+        controlInput: null,
+        allowEmptyOption: true,
+        dropdownParent: 'body',
+      });
+    });
+  }
+
+  document.querySelectorAll('select[data-auto-submit="1"]').forEach((sel) => {
+    sel.addEventListener('change', () => {
+      if (sel.form) {
+        loader.start();
+        sel.form.submit();
+      }
+    });
+  });
+
   const filterForm = document.getElementById('browseFilterForm');
   if (filterForm) {
     filterForm.querySelectorAll('input[type="checkbox"], select').forEach((el) => {
@@ -203,9 +231,19 @@ document.addEventListener('DOMContentLoaded', () => {
 
       boxes.forEach((b, i) => {
         b.addEventListener('input', () => {
-          b.value = b.value.replace(/\D/g, '').slice(-1);
+          const digits = b.value.replace(/\D/g, '');
           otpContainer?.classList.remove('error');
-          if (b.value && i < 5) boxes[i + 1].focus();
+          if (digits.length > 1) {
+            // Handle OS SMS/email OTP autofill (inserts all 6 digits into box 1)
+            const spread = digits.slice(0, 6 - i);
+            spread.split('').forEach((ch, offset) => {
+              if (boxes[i + offset]) boxes[i + offset].value = ch;
+            });
+            boxes[Math.min(i + spread.length, 5)].focus();
+          } else {
+            b.value = digits;
+            if (b.value && i < 5) boxes[i + 1].focus();
+          }
           sync();
         });
         b.addEventListener('keydown', (e) => {
@@ -251,15 +289,40 @@ document.addEventListener('DOMContentLoaded', () => {
         }
       };
       paint();
-      setInterval(() => {
-        if (expiresIn > 0) expiresIn--;
-        if (resendIn > 0) resendIn--;
-        paint();
-      }, 1000);
+      if (expiresIn > 0 || resendIn > 0) {
+        const countdownId = setInterval(() => {
+          if (expiresIn > 0) expiresIn--;
+          if (resendIn > 0) resendIn--;
+          paint();
+          if (expiresIn <= 0 && resendIn <= 0) {
+            clearInterval(countdownId);
+          }
+        }, 1000);
+      }
     }
   }
 
-  // 5. Native-app Admin mobile navigation drawer
+  // Shared focusable selector for accessible modal & mobile drawer focus traps
+  const FOCUSABLE_SEL = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+  const trapFocusIn = (container, e) => {
+    if (e.key !== 'Tab') return;
+    const focusables = Array.from(container.querySelectorAll(FOCUSABLE_SEL)).filter(
+      (el) => el.offsetParent !== null
+    );
+    if (focusables.length === 0) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
+
+  // 5. Native-app Admin mobile navigation drawer (with inert off-screen state & focus trap)
   const adminSidebar = document.getElementById('adminSidebar');
   const adminBackdrop = document.getElementById('adminDrawerBackdrop');
   const adminOpenBtn = document.getElementById('adminDrawerOpen');
@@ -267,31 +330,67 @@ document.addEventListener('DOMContentLoaded', () => {
   const adminExtraOpenBtns = document.querySelectorAll('[data-open-admin-drawer="1"]');
 
   if (adminSidebar && adminBackdrop) {
-    const setDrawer = (open) => {
+    const mobileMedia = window.matchMedia('(max-width: 960px)');
+    let drawerTrigger = null;
+
+    const syncDrawerInert = () => {
+      const isOpen = adminSidebar.classList.contains('drawer-open');
+      if (mobileMedia.matches && !isOpen) {
+        adminSidebar.setAttribute('inert', '');
+        adminSidebar.setAttribute('aria-hidden', 'true');
+      } else {
+        adminSidebar.removeAttribute('inert');
+        adminSidebar.removeAttribute('aria-hidden');
+      }
+    };
+
+    const setDrawer = (open, trigger = null) => {
+      if (open) {
+        drawerTrigger = trigger || document.activeElement;
+      }
       adminSidebar.classList.toggle('drawer-open', open);
       adminBackdrop.hidden = !open;
       document.body.classList.toggle('drawer-locked', open);
       adminOpenBtn?.setAttribute('aria-expanded', open ? 'true' : 'false');
+      adminExtraOpenBtns.forEach((btn) => btn.setAttribute('aria-expanded', open ? 'true' : 'false'));
+      syncDrawerInert();
       if (open) {
         adminCloseBtn?.focus();
+      } else if (drawerTrigger && typeof drawerTrigger.focus === 'function') {
+        drawerTrigger.focus();
+        drawerTrigger = null;
       }
     };
 
-    adminOpenBtn?.addEventListener('click', () => setDrawer(true));
-    adminExtraOpenBtns.forEach((btn) => btn.addEventListener('click', () => setDrawer(true)));
+    syncDrawerInert();
+    mobileMedia.addEventListener('change', () => {
+      if (!mobileMedia.matches && adminSidebar.classList.contains('drawer-open')) {
+        setDrawer(false);
+      } else {
+        syncDrawerInert();
+      }
+    });
+
+    adminOpenBtn?.addEventListener('click', () => setDrawer(true, adminOpenBtn));
+    adminExtraOpenBtns.forEach((btn) => btn.addEventListener('click', () => setDrawer(true, btn)));
     adminCloseBtn?.addEventListener('click', () => setDrawer(false));
     adminBackdrop.addEventListener('click', () => setDrawer(false));
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && adminSidebar.classList.contains('drawer-open')) {
+      if (!adminSidebar.classList.contains('drawer-open')) return;
+      if (e.key === 'Escape') {
         setDrawer(false);
+      } else {
+        trapFocusIn(adminSidebar, e);
       }
     });
   }
 
-  // 6. Accessible in-page confirmation modal for destructive forms (works in browsers & WebViews)
+  // 6. Accessible in-page confirmation modal for destructive forms (focus trap + safe Cancel default)
   const confirmForms = document.querySelectorAll('form[data-confirm]');
   if (confirmForms.length > 0) {
     let pendingForm = null;
+    let pendingSubmitter = null;
+    let modalTrigger = null;
     let backdrop = document.getElementById('slConfirmModal');
 
     if (!backdrop) {
@@ -306,7 +405,7 @@ document.addEventListener('DOMContentLoaded', () => {
       backdrop.innerHTML =
         '<div class="sl-confirm-dialog">' +
           '<p class="eyebrow maroon">CONFIRM ACTION</p>' +
-          '<h3 id="slConfirmTitle">Are you sure?</h3>' +
+          '<h2 id="slConfirmTitle">Are you sure?</h2>' +
           '<p id="slConfirmMessage"></p>' +
           '<div class="sl-confirm-actions">' +
             '<button type="button" class="outline-button" id="slConfirmCancel">Cancel</button>' +
@@ -321,30 +420,44 @@ document.addEventListener('DOMContentLoaded', () => {
     const cancelBtn = document.getElementById('slConfirmCancel');
     const proceedBtn = document.getElementById('slConfirmProceed');
 
-    const closeModal = () => {
+    const closeModal = (restoreFocus = true) => {
       backdrop.hidden = true;
+      document.body.classList.remove('drawer-locked');
       pendingForm = null;
+      pendingSubmitter = null;
+      if (restoreFocus && modalTrigger && typeof modalTrigger.focus === 'function') {
+        modalTrigger.focus();
+      }
+      modalTrigger = null;
     };
 
-    cancelBtn?.addEventListener('click', closeModal);
+    cancelBtn?.addEventListener('click', () => closeModal(true));
     backdrop.addEventListener('click', (ev) => {
       if (ev.target === backdrop) {
-        closeModal();
+        closeModal(true);
       }
     });
     document.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Escape' && !backdrop.hidden) {
-        closeModal();
+      if (backdrop.hidden) return;
+      if (ev.key === 'Escape') {
+        closeModal(true);
+      } else {
+        trapFocusIn(backdrop, ev);
       }
     });
 
     proceedBtn?.addEventListener('click', () => {
       if (!pendingForm) return;
       const formToSubmit = pendingForm;
+      const submitterToUse = pendingSubmitter;
       formToSubmit.dataset.confirmed = '1';
-      closeModal();
+      closeModal(false);
       loader.start();
-      formToSubmit.submit();
+      if (submitterToUse && typeof formToSubmit.requestSubmit === 'function') {
+        formToSubmit.requestSubmit(submitterToUse);
+      } else {
+        formToSubmit.submit();
+      }
     });
 
     confirmForms.forEach((form) => {
@@ -354,6 +467,8 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         e.preventDefault();
         pendingForm = form;
+        pendingSubmitter = e.submitter || form._lastSubmitter || null;
+        modalTrigger = pendingSubmitter || document.activeElement;
         if (titleEl) {
           titleEl.textContent = form.getAttribute('data-confirm-title') || 'Are you sure?';
         }
@@ -364,7 +479,9 @@ document.addEventListener('DOMContentLoaded', () => {
           proceedBtn.textContent = form.getAttribute('data-confirm-label') || 'Confirm Delete';
         }
         backdrop.hidden = false;
-        proceedBtn?.focus();
+        document.body.classList.add('drawer-locked');
+        // Focus Cancel by default to prevent accidental destructive confirmation via Enter
+        (cancelBtn || proceedBtn)?.focus();
       });
     });
   }
@@ -474,10 +591,19 @@ document.addEventListener('DOMContentLoaded', () => {
   if (studyForm && pdfAutoInput && pdfExtractStatus) {
     const extractUrl = studyForm.getAttribute('data-extract-url') || '';
     const csrfInput = studyForm.querySelector('input[name="csrf_token"]');
+    const publishBtn = studyForm.querySelector('button[type="submit"]');
+    let extractAbort = null;
+    let extractSeq = 0;
 
     pdfAutoInput.addEventListener('change', async () => {
       const file = pdfAutoInput.files && pdfAutoInput.files[0];
       if (!file || !extractUrl) return;
+
+      if (extractAbort) {
+        extractAbort.abort();
+      }
+      extractAbort = new AbortController();
+      const mySeq = ++extractSeq;
 
       if (extractTokenInput) {
         extractTokenInput.value = '';
@@ -490,6 +616,7 @@ document.addEventListener('DOMContentLoaded', () => {
         return;
       }
 
+      if (publishBtn) publishBtn.disabled = true;
       loader.start();
       const startedAt = Date.now();
       pdfExtractStatus.hidden = false;
@@ -519,10 +646,21 @@ document.addEventListener('DOMContentLoaded', () => {
           method: 'POST',
           body: formData,
           credentials: 'same-origin',
+          signal: extractAbort.signal,
         });
-        const data = await res.json();
-        if (!res.ok || !data.ok) {
-          throw new Error(data.error || 'Could not extract PDF metadata.');
+        if (mySeq !== extractSeq) return;
+
+        if (res.status === 401 || res.status === 403) {
+          throw new Error('Your admin session or security token expired. Please refresh this page before publishing.');
+        }
+
+        const ct = res.headers.get('content-type') || '';
+        let data = null;
+        if (ct.includes('application/json')) {
+          data = await res.json();
+        }
+        if (!res.ok || !data || !data.ok) {
+          throw new Error((data && data.error) || `Server returned HTTP ${res.status} while extracting PDF metadata.`);
         }
 
         if (extractTokenInput && data.extract_token) {
@@ -573,11 +711,16 @@ document.addEventListener('DOMContentLoaded', () => {
           pdfExtractStatus.textContent = `Auto-populated all metadata${secLabel} (${data.char_count || 0} chars, ${authorCount} author${authorCount === 1 ? '' : 's'} via ${methodLabel})${absNote}. Validate before publishing.`;
         }
       } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        if (mySeq !== extractSeq) return;
         pdfExtractStatus.className = 'pdf-extract-status error';
         pdfExtractStatus.textContent = `${err.message || 'Automatic extraction failed.'} Please enter metadata manually as fallback.`;
       } finally {
         clearInterval(timerId);
-        loader.done();
+        if (mySeq === extractSeq) {
+          if (publishBtn) publishBtn.disabled = false;
+          loader.done();
+        }
       }
     });
   }
@@ -629,11 +772,22 @@ document.addEventListener('DOMContentLoaded', () => {
     ctx.restore();
   };
 
+  const pdfDomWatermark = document.getElementById('pdfDomWatermark');
+  const pdfLoadError = document.getElementById('pdfLoadError');
+  const pdfLoadErrorText = document.getElementById('pdfLoadErrorText');
+  let activeRenderTask = null;
+
   const renderPdfPage = (num) => {
     if (!pdfDoc || !pdfCanvas) return;
+    if (activeRenderTask && typeof activeRenderTask.cancel === 'function') {
+      try { activeRenderTask.cancel(); } catch (_) {}
+      activeRenderTask = null;
+    }
     isRendering = true;
     const watermarkText = pdfViewer ? (pdfViewer.getAttribute('data-watermark') || '') : '';
+    let renderedPageRef = null;
     pdfDoc.getPage(num).then((page) => {
+      renderedPageRef = page;
       const baseViewport = page.getViewport({ scale: 1.0 });
       const canvasHost = pdfCanvas.parentElement;
       const hostStyle = canvasHost ? window.getComputedStyle(canvasHost) : null;
@@ -653,19 +807,35 @@ document.addEventListener('DOMContentLoaded', () => {
       pdfCanvas.style.height = `${Math.floor(cssViewport.height)}px`;
 
       const renderTask = page.render({ canvasContext: ctx, viewport: renderViewport });
+      activeRenderTask = renderTask;
       return renderTask.promise.then(() => {
+        activeRenderTask = null;
         bakeCanvasWatermark(ctx, pdfCanvas.width, pdfCanvas.height, watermarkText);
+        if (pdfDomWatermark) pdfDomWatermark.hidden = true;
       });
     }).then(() => {
+      if (renderedPageRef && typeof renderedPageRef.cleanup === 'function') {
+        try { renderedPageRef.cleanup(); } catch (_) {}
+      }
       isRendering = false;
+      loader.done();
       updateToolbar();
       if (pendingPage !== null) {
         const next = pendingPage;
         pendingPage = null;
         renderPdfPage(next);
       }
-    }).catch(() => {
+    }).catch((err) => {
       isRendering = false;
+      loader.done();
+      if (err && err.name === 'RenderingCancelledException') return;
+      pendingPage = null;
+      if (pdfLoadError) {
+        if (pdfLoadErrorText) {
+          pdfLoadErrorText.textContent = 'Could not render this PDF page. Please try refreshing the page.';
+        }
+        pdfLoadError.hidden = false;
+      }
     });
   };
 
@@ -700,42 +870,76 @@ document.addEventListener('DOMContentLoaded', () => {
         if (key === 'printscreen' && pdfPrivacyVeil) {
           pdfPrivacyVeil.hidden = false;
           setTimeout(() => {
-            if (document.hasFocus()) pdfPrivacyVeil.hidden = true;
+            if (!document.hidden) pdfPrivacyVeil.hidden = true;
           }, 1500);
         }
       });
 
       if (pdfPrivacyVeil) {
-        window.addEventListener('blur', () => {
-          pdfPrivacyVeil.hidden = false;
-        });
-        window.addEventListener('focus', () => {
-          pdfPrivacyVeil.hidden = true;
+        document.addEventListener('visibilitychange', () => {
+          pdfPrivacyVeil.hidden = !document.hidden;
         });
       }
     }
 
-    if (pdfUrl && pdfCanvas && typeof window.pdfjsLib !== 'undefined') {
-      window.pdfjsLib.GlobalWorkerOptions.workerSrc =
-        'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js';
+    if (pdfUrl && pdfCanvas) {
+      const PDFJS_VER = '4.10.38';
+      const pdfMainUrl = `https://cdn.jsdelivr.net/npm/pdfjs-dist@${PDFJS_VER}/legacy/build/pdf.min.mjs`;
+      const pdfWorkerCdnUrl = `https://cdn.jsdelivr.net/npm/pdfjs-dist@${PDFJS_VER}/legacy/build/pdf.worker.min.mjs`;
+      let pdfWorkerBlobUrl = null;
 
       loader.start();
-      window.pdfjsLib.getDocument({ url: pdfUrl, withCredentials: true }).promise
+      Promise.all([
+        import(pdfMainUrl),
+        fetch(pdfWorkerCdnUrl, { mode: 'cors' })
+          .then((r) => (r.ok ? r.text() : null))
+          .catch(() => null),
+      ])
+        .then(([pdfjsLib, workerCode]) => {
+          if (workerCode) {
+            const blob = new Blob([workerCode], { type: 'text/javascript' });
+            pdfWorkerBlobUrl = URL.createObjectURL(blob);
+            pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerBlobUrl;
+          } else {
+            pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerCdnUrl;
+          }
+          return pdfjsLib.getDocument({
+            url: pdfUrl,
+            withCredentials: true,
+            isEvalSupported: false,
+          }).promise;
+        })
         .then((doc) => {
           pdfDoc = doc;
           totalPages = doc.numPages || 1;
           currentPage = 1;
           if (pdfPage) pdfPage.hidden = true;
+          if (pdfLoadError) pdfLoadError.hidden = true;
           pdfCanvas.hidden = false;
           updateToolbar();
           renderPdfPage(currentPage);
         })
         .catch(() => {
-          updateToolbar();
-        })
-        .finally(() => {
           loader.done();
+          updateToolbar();
+          if (pdfLoadError) {
+            if (pdfLoadErrorText) {
+              pdfLoadErrorText.textContent = 'Could not load the PDF document. Please refresh the page to obtain a new viewer token.';
+            }
+            pdfLoadError.hidden = false;
+          }
         });
+
+      window.addEventListener('pagehide', () => {
+        if (pdfDoc && typeof pdfDoc.destroy === 'function') {
+          try { pdfDoc.destroy(); } catch (_) {}
+          pdfDoc = null;
+        }
+        if (pdfWorkerBlobUrl) {
+          try { URL.revokeObjectURL(pdfWorkerBlobUrl); } catch (_) {}
+          pdfWorkerBlobUrl = null;
+        }
+      });
 
       // Re-fit PDF canvas cleanly when rotating mobile device or resizing window
       let resizeTimer = null;

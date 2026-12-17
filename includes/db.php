@@ -43,6 +43,45 @@ function backfill_split_names(PDO $pdo): void
     }
 }
 
+const SCHOLARLOCAL_SCHEMA_VERSION = '1.3.2';
+
+/**
+ * Checks whether the current database has already completed schema migrations
+ * for SCHOLARLOCAL_SCHEMA_VERSION via a single lightweight SELECT query.
+ */
+function is_schema_up_to_date(PDO $pdo): bool
+{
+    try {
+        $stmt = $pdo->prepare("SELECT setting_value FROM system_settings WHERE setting_key = 'schema_version' LIMIT 1");
+        $stmt->execute();
+        return (string) ($stmt->fetchColumn() ?: '') === SCHOLARLOCAL_SCHEMA_VERSION;
+    } catch (Throwable $ex) {
+        return false;
+    }
+}
+
+function mark_schema_up_to_date(PDO $pdo): void
+{
+    try {
+        if (DB_DRIVER === 'sqlite') {
+            $stmt = $pdo->prepare(
+                "INSERT INTO system_settings (setting_key, setting_value, description)
+                 VALUES ('schema_version', ?, 'Applied ScholarLocal schema migration version')
+                 ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value"
+            );
+        } else {
+            $stmt = $pdo->prepare(
+                "INSERT INTO `system_settings` (`setting_key`, `setting_value`, `description`)
+                 VALUES ('schema_version', ?, 'Applied ScholarLocal schema migration version')
+                 ON DUPLICATE KEY UPDATE `setting_value` = VALUES(`setting_value`)"
+            );
+        }
+        $stmt->execute([SCHOLARLOCAL_SCHEMA_VERSION]);
+    } catch (Throwable $ex) {
+        error_log('[ScholarLocal Schema Version] ' . $ex->getMessage());
+    }
+}
+
 /**
  * Ensures incremental schema additions exist on existing SQLite databases.
  */
@@ -53,6 +92,10 @@ function ensure_sqlite_migrations(PDO $pdo): void
         return;
     }
     $migrated = true;
+
+    if (is_schema_up_to_date($pdo)) {
+        return;
+    }
 
     try {
         // 1. Studies table incremental columns
@@ -194,6 +237,8 @@ function ensure_sqlite_migrations(PDO $pdo): void
 
         $pdo->exec('CREATE INDEX IF NOT EXISTS idx_users_secondary_email ON users (secondary_email)');
         $pdo->exec('CREATE INDEX IF NOT EXISTS idx_audit_user_created ON audit_logs (user_id, created_at)');
+        $pdo->exec('CREATE INDEX IF NOT EXISTS idx_audit_target ON audit_logs (target_type, target_id)');
+        $pdo->exec('CREATE INDEX IF NOT EXISTS idx_audit_ip ON audit_logs (ip_address)');
         $pdo->exec('CREATE INDEX IF NOT EXISTS idx_role_change_user ON role_change_logs (user_id, created_at)');
         $pdo->exec('CREATE INDEX IF NOT EXISTS idx_profile_req_user_status ON profile_change_requests (user_id, status)');
         $pdo->exec('CREATE INDEX IF NOT EXISTS idx_profile_req_status ON profile_change_requests (status, created_at)');
@@ -203,6 +248,7 @@ function ensure_sqlite_migrations(PDO $pdo): void
             "INSERT OR IGNORE INTO system_settings (setting_key, setting_value, description)
              VALUES ('email_verification_required', 'enabled', 'Require 6-digit PUP email OTP verification for new accounts')"
         );
+        mark_schema_up_to_date($pdo);
     } catch (Throwable $ex) {
         error_log('[ScholarLocal SQLite Migration] ' . $ex->getMessage());
     }
@@ -219,6 +265,10 @@ function ensure_mysql_migrations(PDO $pdo): void
         return;
     }
     $migrated = true;
+
+    if (is_schema_up_to_date($pdo)) {
+        return;
+    }
 
     try {
         $stmt = $pdo->prepare(
@@ -394,11 +444,27 @@ function ensure_mysql_migrations(PDO $pdo): void
             // Already widened or unsupported
         }
 
+        // Ensure hot-query indexes exist on upgraded MySQL/TiDB databases (idempotent)
+        $indexStatements = [
+            'ALTER TABLE `users` ADD INDEX `idx_users_secondary_email` (`secondary_email`)',
+            'ALTER TABLE `audit_logs` ADD INDEX `idx_audit_user_created` (`user_id`, `created_at`)',
+            'ALTER TABLE `audit_logs` ADD INDEX `idx_audit_target` (`target_type`, `target_id`)',
+            'ALTER TABLE `audit_logs` ADD INDEX `idx_audit_ip` (`ip_address`)',
+        ];
+        foreach ($indexStatements as $idxSql) {
+            try {
+                $pdo->exec($idxSql);
+            } catch (Throwable $ignore) {
+                // Index already exists
+            }
+        }
+
         // Ensure email_verification_required toggle exists in system_settings
         $pdo->exec(
             "INSERT IGNORE INTO `system_settings` (`setting_key`, `setting_value`, `description`)
              VALUES ('email_verification_required', 'enabled', 'Require 6-digit PUP email OTP verification for new accounts')"
         );
+        mark_schema_up_to_date($pdo);
     } catch (Throwable $ex) {
         error_log('[ScholarLocal MySQL Migration] ' . $ex->getMessage());
     }
@@ -429,6 +495,12 @@ function get_db(): PDO
         $pdo = new PDO('sqlite:' . SQLITE_PATH, null, null, $options);
         $pdo->exec('PRAGMA foreign_keys = ON;');
         $pdo->exec('PRAGMA busy_timeout = 5000;');
+        try {
+            $pdo->exec('PRAGMA journal_mode = WAL;');
+            $pdo->exec('PRAGMA synchronous = NORMAL;');
+        } catch (Throwable $ignore) {
+            // Fallback silently if filesystem does not support WAL
+        }
         if ($needsInit) {
             $schemaFile = dirname(__DIR__) . '/database/schema.sqlite.sql';
             if (is_file($schemaFile)) {

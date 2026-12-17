@@ -6,6 +6,7 @@ declare(strict_types=1);
  * delete study, or trigger batch TF-IDF/IDF recalculation.
  */
 require_once dirname(__DIR__) . '/includes/auth.php';
+require_once dirname(__DIR__) . '/includes/rate_limit.php';
 require_once dirname(__DIR__) . '/includes/tfidf.php';
 
 @set_time_limit(300);
@@ -25,6 +26,7 @@ $pdo = get_db();
 $action = (string) ($_POST['action'] ?? '');
 
 if ($action === 'recalculate_idf') {
+    enforce_rate_limit('recalculate_idf', 5, 300, $admin, false);
     $stats = tfidf_recalculate_corpus($pdo);
     log_audit(
         (int) $admin['id'],
@@ -60,6 +62,12 @@ if ($action === 'set_status') {
         exit;
     }
 
+    $reviewRequired = is_setting_enabled('submission_review_required', true);
+    if ($newStatus === 'approved' && $reviewRequired && !is_super_admin($admin)) {
+        header('Location: ' . url('admin/index.php?section=repository&notice=forbidden'));
+        exit;
+    }
+
     $upd = $pdo->prepare('UPDATE studies SET review_status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?');
     $upd->execute([$newStatus, $studyId]);
 
@@ -76,14 +84,6 @@ if ($action === 'set_status') {
 }
 
 if ($action === 'delete') {
-    if (!empty($study['pdf_filename'])) {
-        $safeFile = basename((string) $study['pdf_filename']);
-        $filePath = UPLOAD_DIR . '/' . $safeFile;
-        if (is_file($filePath) && is_writable($filePath)) {
-            @unlink($filePath);
-        }
-    }
-
     try {
         tfidf_remove_study_index($pdo, $studyId);
     } catch (Throwable $ex) {
@@ -91,6 +91,22 @@ if ($action === 'delete') {
     }
     $del = $pdo->prepare('DELETE FROM studies WHERE id = ?');
     $del->execute([$studyId]);
+
+    // Unlink PDF only AFTER the database row has been deleted
+    if ($del->rowCount() > 0 && !empty($study['pdf_filename'])) {
+        $safeFile = basename((string) $study['pdf_filename']);
+        $uploadRoot = realpath(UPLOAD_DIR);
+        $filePath = $uploadRoot !== false ? realpath($uploadRoot . DIRECTORY_SEPARATOR . $safeFile) : false;
+        if (
+            $uploadRoot !== false
+            && $filePath !== false
+            && str_starts_with($filePath, $uploadRoot . DIRECTORY_SEPARATOR)
+            && is_file($filePath)
+            && is_writable($filePath)
+        ) {
+            @unlink($filePath);
+        }
+    }
 
     log_audit((int) $admin['id'], 'STUDY_DELETED', 'study', $studyId, "Deleted {$study['title']}");
     header('Location: ' . url('admin/index.php?section=repository&notice=deleted'));

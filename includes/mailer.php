@@ -118,13 +118,27 @@ function send_via_gmail_webhook(
         return false;
     }
 
+    // Require HTTPS for webhook transport so webhook_secret and OTP codes never travel in cleartext
+    if (!str_starts_with(strtolower($cfg['webhook_url']), 'https://')) {
+        error_log('ScholarLocal Mail Webhook error: webhook_url must use https://.');
+        return false;
+    }
+
+    $toEmail = trim(preg_replace('/[\r\n]+/', '', $toEmail) ?? '');
+    if (!filter_var($toEmail, FILTER_VALIDATE_EMAIL)) {
+        error_log('ScholarLocal Mail Webhook error: invalid recipient email.');
+        return false;
+    }
+    $subject = trim(preg_replace('/[\r\n]+/', ' ', $subject) ?? '');
+    $fromName = trim(preg_replace('/[\r\n]+/', ' ', (string) $cfg['from_name']) ?? 'ScholarLocal');
+
     $payload = [
         'secret'   => $cfg['webhook_secret'],
         'to'       => $toEmail,
         'subject'  => $subject,
         'html'     => $htmlBody,
         'text'     => $textBody !== '' ? $textBody : strip_tags($htmlBody),
-        'fromName' => $cfg['from_name'],
+        'fromName' => $fromName,
     ];
 
     $jsonPayload = json_encode($payload, JSON_UNESCAPED_UNICODE);
@@ -141,12 +155,17 @@ function send_via_gmail_webhook(
         }
 
         curl_setopt_array($ch, [
-            CURLOPT_POST           => true,
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_FOLLOWLOCATION => true,
-            CURLOPT_TIMEOUT        => 12,
-            CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
-            CURLOPT_POSTFIELDS     => $jsonPayload,
+            CURLOPT_POST            => true,
+            CURLOPT_RETURNTRANSFER  => true,
+            CURLOPT_FOLLOWLOCATION  => true,
+            CURLOPT_MAXREDIRS       => 3,
+            CURLOPT_PROTOCOLS       => CURLPROTO_HTTPS,
+            CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTPS,
+            CURLOPT_SSL_VERIFYPEER  => true,
+            CURLOPT_SSL_VERIFYHOST  => 2,
+            CURLOPT_TIMEOUT         => 12,
+            CURLOPT_HTTPHEADER      => ['Content-Type: application/json'],
+            CURLOPT_POSTFIELDS      => $jsonPayload,
         ]);
 
         $response = curl_exec($ch);
@@ -156,7 +175,8 @@ function send_via_gmail_webhook(
 
         $decoded = is_string($response) ? json_decode($response, true) : null;
         if ($response === false || $status < 200 || $status >= 300 || empty($decoded['ok'])) {
-            error_log("ScholarLocal Mail Webhook error (HTTP {$status}): " . ($curlErr ?: (string) $response));
+            $errSnippet = $curlErr ?: substr((string) $response, 0, 200);
+            error_log("ScholarLocal Mail Webhook error (HTTP {$status}): " . $errSnippet);
             return false;
         }
 
@@ -172,12 +192,19 @@ function send_via_gmail_webhook(
             'timeout'         => 12,
             'ignore_errors'   => true,
             'follow_location' => 1,
+            'max_redirects'   => 3,
+        ],
+        'ssl' => [
+            'verify_peer'      => true,
+            'verify_peer_name' => true,
         ],
     ]);
     $response = @file_get_contents($cfg['webhook_url'], false, $context);
+    $statusLine = (string) ($http_response_header[0] ?? '');
+    $httpOk = (bool) preg_match('/\s2\d\d\b/', $statusLine);
     $decoded = is_string($response) ? json_decode($response, true) : null;
-    if ($response === false || empty($decoded['ok'])) {
-        error_log('ScholarLocal Mail Webhook stream error: ' . (is_string($response) ? $response : 'request failed'));
+    if ($response === false || !$httpOk || empty($decoded['ok'])) {
+        error_log('ScholarLocal Mail Webhook stream error: ' . (is_string($response) ? substr($response, 0, 200) : 'request failed'));
         return false;
     }
 

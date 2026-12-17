@@ -101,10 +101,14 @@ class ScholarLocalXlsxBuilder
 
     private static function sanitizeText(string $value): string
     {
+        // Scrub invalid UTF-8 bytes before regex so malformed bytes never wipe a cell
+        $clean = function_exists('mb_scrub')
+            ? mb_scrub($value, 'UTF-8')
+            : (iconv('UTF-8', 'UTF-8//IGNORE', $value) ?: $value);
         // Remove XML 1.0 invalid control characters
-        $clean = preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/u', '', $value) ?? '';
-        // Prevent CSV/Excel formula injection on untrusted strings
-        if ($clean !== '' && in_array($clean[0], ['=', '+', '@'], true)) {
+        $clean = preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/u', '', $clean) ?? $clean;
+        // Prevent CSV/Excel formula injection (including leading whitespace/tabs and leading '-')
+        if ($clean !== '' && preg_match('/^[\s\t\r\n]*[=+\-@]/', $clean) === 1) {
             $clean = "'" . $clean;
         }
         return $clean;

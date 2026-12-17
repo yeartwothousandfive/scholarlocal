@@ -3,11 +3,11 @@ ServerSignature Off
 ErrorDocument 404 /404.php
 
 <IfModule mod_headers.c>
-    Header always set X-Content-Type-Options "nosniff"
-    Header always set X-Frame-Options "SAMEORIGIN"
-    Header always set Referrer-Policy "strict-origin-when-cross-origin"
-    Header always set Cross-Origin-Opener-Policy "same-origin"
-    Header always set Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+    Header setifempty X-Content-Type-Options "nosniff"
+    Header setifempty X-Frame-Options "SAMEORIGIN"
+    Header setifempty Referrer-Policy "strict-origin-when-cross-origin"
+    Header setifempty Cross-Origin-Opener-Policy "same-origin"
+    Header setifempty Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
     Header always unset X-Powered-By
 
     # Static asset caching for ISO/IEC 25010:2023 Performance Efficiency
@@ -16,10 +16,14 @@ ErrorDocument 404 /404.php
     </FilesMatch>
 </IfModule>
 
+<IfModule mod_deflate.c>
+    AddOutputFilterByType DEFLATE text/html text/plain text/css application/javascript text/javascript application/json image/svg+xml
+</IfModule>
+
 # Protect sensitive directories, dotfiles, and build/dependency manifests
 <IfModule mod_rewrite.c>
     RewriteEngine On
-    RewriteRule ^(config|database|includes|uploads|algo|vendor|scripts|docker)/ - [F,L]
+    RewriteRule ^(config|database|includes|uploads|algo|vendor|scripts|docker)/ - [F,L,NC]
     RewriteRule (^|/)\. - [F,L]
-    RewriteRule ^(composer\.(json|lock)|Dockerfile|README\.md)$ - [F,L]
+    RewriteRule ^(composer\.(json|lock)|Dockerfile|README\.md)$ - [F,L,NC]
 </IfModule>

@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 require_once dirname(__DIR__) . '/includes/auth.php';
+require_once dirname(__DIR__) . '/includes/rate_limit.php';
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     http_response_code(405);
@@ -18,6 +19,7 @@ $user = require_login();
 $action = (string) ($_POST['action'] ?? 'create');
 
 if ($action === 'create') {
+    enforce_rate_limit('download_request', 15, 300, $user, false);
     $studyId = (int) ($_POST['study_id'] ?? 0);
     $purpose = trim((string) ($_POST['purpose'] ?? ''));
 
@@ -40,8 +42,8 @@ if ($action === 'create') {
         exit;
     }
 
-    // Prevent duplicate pending requests
-    $dupStmt = $pdo->prepare("SELECT id FROM download_requests WHERE user_id = ? AND study_id = ? AND status = 'pending' LIMIT 1");
+    // Prevent duplicate pending or already-approved requests
+    $dupStmt = $pdo->prepare("SELECT id FROM download_requests WHERE user_id = ? AND study_id = ? AND status IN ('pending', 'approved') LIMIT 1");
     $dupStmt->execute([(int) $user['id'], $studyId]);
     if ($dupStmt->fetch()) {
         header('Location: ' . url('study.php?id=' . $studyId . '&req=exists'));
@@ -86,7 +88,9 @@ if ($action === 'review') {
         $upd->execute([$newStatus, $reviewNote !== '' ? $reviewNote : null, (int) $user['id'], $requestId]);
     }
 
-    log_audit((int) $user['id'], 'DOWNLOAD_REQUEST_' . strtoupper($newStatus), 'download_request', $requestId, $reviewNote);
+    if ($upd->rowCount() > 0) {
+        log_audit((int) $user['id'], 'DOWNLOAD_REQUEST_' . strtoupper($newStatus), 'download_request', $requestId, $reviewNote);
+    }
     header('Location: ' . url('admin/index.php?section=' . $returnSection . '&notice=updated'));
     exit;
 }

@@ -17,14 +17,17 @@ if (!$user && !is_setting_enabled('public_repository_access', true)) {
 
 enforce_rate_limit('api_search', 60, 60, $user, true);
 
-$query = trim((string) ($_GET['q'] ?? ''));
-if (mb_strlen($query) < 2) {
+$query = mb_substr(trim((string) ($_GET['q'] ?? '')), 0, 200, 'UTF-8');
+if (mb_strlen($query, 'UTF-8') < 2) {
     http_response_code(400);
     echo json_encode(['ok' => false, 'error' => 'Enter at least two characters to search.', 'results' => []]);
     exit;
 }
 
 $programFilter = trim((string) ($_GET['program'] ?? ''));
+if ($programFilter !== '' && !array_key_exists($programFilter, ITECH_PROGRAMS)) {
+    $programFilter = '';
+}
 $yearFilter = (int) ($_GET['year'] ?? 0);
 
 $pdo = get_db();
@@ -83,4 +86,4 @@ echo json_encode([
     'count'      => count($enriched),
     'latency_ms' => round((microtime(true) - $tStart) * 1000, 2),
     'results'    => $enriched,
-]);
+], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);

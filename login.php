@@ -22,6 +22,9 @@ if (isset($_GET['notice'])) {
     } elseif ($_GET['notice'] === 'password_reset') {
         $message = 'Your password has been reset. You can now sign in with your new password.';
         $messageType = 'success';
+    } elseif ($_GET['notice'] === 'already_verified') {
+        $message = 'Your email is already verified. Please sign in with your institutional credentials.';
+        $messageType = 'success';
     }
 }
 
@@ -77,15 +80,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $message = 'Select your diploma program.';
                 } elseif (!is_valid_pup_email($form['email']) || strlen($form['email']) > 160) {
                     $message = 'Use a valid PUP institutional email address (@iskolarngbayan.pup.edu.ph or @pup.edu.ph).';
-                } elseif (strlen($password) < 8) {
-                    $message = 'Use a password with at least eight characters.';
+                } elseif ($form['account_type'] === 'faculty' && !str_ends_with($form['email'], '@pup.edu.ph')) {
+                    $message = 'Faculty self-registration requires a @pup.edu.ph institutional email address.';
+                } elseif (strlen($password) < 8 || trim($password) === '') {
+                    $message = 'Use a password with at least eight non-space characters.';
+                } elseif (strlen($password) > 72) {
+                    $message = 'Password must be 72 characters or fewer.';
                 } elseif (!$consent) {
                     $message = 'Please accept the Data Privacy Notice to create an account.';
                 } elseif ($verifyRequired && !is_mailer_configured()) {
                     $message = 'Email verification is enabled, but the server email delivery settings are not configured yet. Please contact the repository administrator.';
                 } else {
                     $dup = $pdo->prepare(
-                        'SELECT id, email, student_id, account_status, email_verified
+                        'SELECT id, email, student_id, account_status, email_verified, verify_sent_at
                          FROM users
                          WHERE email = ? OR student_id = ?
                          LIMIT 2'
@@ -94,6 +101,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $matches = $dup->fetchAll();
 
                     $reusablePendingId = null;
+                    $reusablePendingSentAt = 0;
                     if (count($matches) === 1) {
                         $m = $matches[0];
                         if (
@@ -103,6 +111,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             && strtoupper((string) $m['student_id']) === $form['student_id']
                         ) {
                             $reusablePendingId = (int) $m['id'];
+                            $reusablePendingSentAt = (int) ($m['verify_sent_at'] ?? 0);
                         }
                     }
 
@@ -158,6 +167,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             }
 
                             if ($verifyRequired) {
+                                $cooldownLeft = VERIFY_RESEND_COOLDOWN - (time() - $reusablePendingSentAt);
+                                if ($reusablePendingId !== null && $cooldownLeft > 0) {
+                                    $_SESSION['pending_verify_user'] = $newId;
+                                    $_SESSION['verify_next'] = $next;
+                                    header('Location: ' . url('verify.php'));
+                                    exit;
+                                }
                                 $sent = send_verification_code($pdo, [
                                     'id'        => $newId,
                                     'email'     => $form['email'],
@@ -171,6 +187,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             }
 
                             session_regenerate_id(true);
+                            rotate_csrf_token();
                             $_SESSION['user_id'] = $newId;
                             $_SESSION['user_role'] = $role;
                             header('Location: ' . url($next));
@@ -189,21 +206,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if ($form['email'] === '' || $password === '') {
                 $message = 'Enter your institutional email and password.';
             } else {
-                // Explicitly prevent signing in with a secondary recovery email
-                $secStmt = $pdo->prepare('SELECT id FROM users WHERE secondary_email = ? LIMIT 1');
-                $secStmt->execute([$form['email']]);
-                $isSecondary = (bool) $secStmt->fetch();
+                enforce_rate_limit('auth_login_email', 10, 300, null, false, $form['email']);
 
                 $stmt = $pdo->prepare('SELECT * FROM users WHERE email = ? LIMIT 1');
                 $stmt->execute([$form['email']]);
                 $found = $stmt->fetch();
 
-                if (!$found && $isSecondary) {
-                    $message = 'Secondary emails are for OTP codes and password recovery only. Please sign in using your PUP institutional email.';
-                } elseif (!$found || !verify_user_password($pdo, $found, $password)) {
-                    if ($found) {
-                        log_audit((int) $found['id'], 'LOGIN_FAILED', 'user', (int) $found['id'], 'Incorrect password on student/faculty portal');
-                    }
+                if (!$found) {
+                    dummy_password_verify($password);
+                    $message = 'The email or password is incorrect.';
+                } elseif (!verify_user_password($pdo, $found, $password)) {
+                    log_audit((int) $found['id'], 'LOGIN_FAILED', 'user', (int) $found['id'], 'Incorrect password on student/faculty portal');
                     $message = 'The email or password is incorrect.';
                 } elseif (
                     $found['account_status'] === 'pending'
@@ -217,8 +230,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $_SESSION['verify_next'] = $next;
                         $expired = time() > (int) ($found['verify_expires_at'] ?? 0);
                         $locked = (int) ($found['verify_attempts'] ?? 0) >= VERIFY_MAX_ATTEMPTS;
+                        $wrongPurpose = (string) ($found['otp_purpose'] ?? '') !== 'verify_email';
                         $cooldownPassed = (time() - (int) ($found['verify_sent_at'] ?? 0)) >= VERIFY_RESEND_COOLDOWN;
-                        if (empty($found['verify_code_hash']) || (($expired || $locked) && $cooldownPassed)) {
+                        if (empty($found['verify_code_hash']) || (($expired || $locked || $wrongPurpose) && $cooldownPassed)) {
                             $sent = send_verification_code($pdo, $found);
                             $_SESSION['verify_flash'] = $sent ? 'sent' : 'failed';
                         }
@@ -229,6 +243,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $message = 'This account is ' . (string) $found['account_status'] . '. Contact the repository office.';
                 } else {
                     session_regenerate_id(true);
+                    rotate_csrf_token();
                     $_SESSION['user_id'] = (int) $found['id'];
                     $_SESSION['user_role'] = $found['role'];
                     log_audit((int) $found['id'], 'USER_LOGIN', 'user', (int) $found['id'], 'Signed in via institutional portal');
@@ -262,7 +277,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     </div>
     <section class="auth-card<?= $mode === 'register' ? ' auth-card-wide' : '' ?>">
         <a class="auth-brand" href="<?= e(url('index.php')) ?>">
-            <img class="seal" src="<?= e(url('assets/images/scholarlocal-logo.png')) ?>" alt="ScholarLocal logo" width="48" height="48">
+            <img class="seal" src="<?= e(url('assets/images/scholarlocal-logo.png')) ?>" alt="" width="40" height="40">
             <span>
                 <strong>ScholarLocal</strong>
                 <small>PUP Research Repository</small>
@@ -292,7 +307,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 <?php if (is_admin($user)): ?>
                     <a class="auth-submit" href="<?= e(url('admin/index.php')) ?>">Open Admin Dashboard</a>
                 <?php endif; ?>
-                <a class="outline-button" style="justify-content:center;" href="<?= e(url('logout.php?token=' . urlencode(csrf_token()))) ?>">Sign out</a>
+                <form method="post" action="<?= e(url('logout.php')) ?>">
+                    <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
+                    <button class="outline-button" type="submit" style="width:100%;justify-content:center;">Sign out</button>
+                </form>
             </div>
         <?php else: ?>
             <form method="post" action="<?= e(url('login.php?mode=' . $mode . ($next !== 'index.php' ? '&next=' . urlencode($next) : ''))) ?>">
@@ -359,15 +377,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     </div>
                 </label>
 
-                <label>
-                    <span class="label-row">
-                        <span>Password</span>
+                <div class="auth-field-group">
+                    <div class="label-row">
+                        <label for="authPasswordInput">Password</label>
                         <?php if ($mode === 'login'): ?>
                             <a class="inline-forgot-link" href="<?= e(url('forgot-password.php')) ?>">Forgot password?</a>
                         <?php endif; ?>
-                    </span>
+                    </div>
                     <div class="field">
-                        <input name="password" type="password" minlength="8" autocomplete="<?= $mode === 'login' ? 'current-password' : 'new-password' ?>" placeholder="At least 8 characters" required>
+                        <input id="authPasswordInput" name="password" type="password" minlength="8" maxlength="72" autocomplete="<?= $mode === 'login' ? 'current-password' : 'new-password' ?>" placeholder="At least 8 characters" required>
                         <button type="button" class="toggle-password" aria-label="Show password" aria-pressed="false">
                             <svg class="icon-eye" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                                 <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/>
@@ -380,7 +398,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             </svg>
                         </button>
                     </div>
-                </label>
+                </div>
 
                 <div class="privacy-notice">
                     <div class="privacy-notice-heading">
@@ -400,7 +418,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 </div>
 
                 <?php if ($message !== ''): ?>
-                    <p class="form-message <?= e($messageType) ?>" role="alert" aria-live="polite"><?= e($message) ?></p>
+                    <p class="form-message <?= e($messageType) ?>" role="<?= $messageType === 'error' ? 'alert' : 'status' ?>"><?= e($message) ?></p>
                 <?php endif; ?>
 
                 <button class="auth-submit" type="submit">

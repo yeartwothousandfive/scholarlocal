@@ -257,7 +257,7 @@ nav .login-nav:hover {
   background: transparent;
 }
 .main-search input::placeholder {
-  color: #928a84;
+  color: #6d6560;
 }
 .main-search button,
 .compact-search button,
@@ -884,7 +884,7 @@ nav .login-nav:hover {
   right: 24px;
   bottom: 18px;
   font-size: 10px;
-  color: #777;
+  color: #595959;
 }
 .pdf-locked-banner {
   background: #2e2927;
@@ -1039,15 +1039,32 @@ nav .login-nav:hover {
   line-height: 1.5;
   margin: 8px 0 0;
 }
-.auth-card form > label {
+.auth-card form > label,
+.auth-card form > .auth-field-group {
   display: block;
   margin-bottom: 17px;
 }
-.auth-card label > span {
+.auth-card label > span,
+.auth-field-group > label,
+.auth-field-group > .label-row {
   display: block;
   font-size: 13px;
   font-weight: 700;
   margin-bottom: 7px;
+}
+.auth-field-group > .label-row label {
+  margin: 0;
+  font-size: inherit;
+  font-weight: inherit;
+}
+.settings-field-group {
+  display: grid;
+  gap: 8px;
+}
+.settings-field-group > label {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink-700);
 }
 .field {
   border: 1px solid var(--line);
@@ -2285,7 +2302,22 @@ button:focus-visible,
 input:focus-visible,
 select:focus-visible,
 textarea:focus-visible {
-  outline: 2.5px solid var(--maroon-800, #800000);
+  outline: 2.5px solid var(--maroon-800, #7b1022);
+  outline-offset: 2px;
+}
+/* High-contrast focus outlines on dark maroon/charcoal surfaces (WCAG 2.2 >= 8:1) */
+.site-header a:focus-visible,
+.site-header button:focus-visible,
+.hero a:focus-visible,
+.hero button:focus-visible,
+.page-banner a:focus-visible,
+.page-banner button:focus-visible,
+.admin-sidebar a:focus-visible,
+.admin-sidebar button:focus-visible,
+.admin-welcome a:focus-visible,
+.viewer-toolbar button:focus-visible,
+footer a:focus-visible {
+  outline: 2.5px solid var(--gold-300, #f5d87e);
   outline-offset: 2px;
 }
 
@@ -2321,6 +2353,12 @@ textarea:focus-visible {
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+  .sl-global-loader-bar,
+  .sl-inline-progress-bar {
+    width: 100% !important;
+    transform: none !important;
+    animation: none !important;
+  }
 }
 
 /* Accessible in-page confirmation modal for destructive admin actions */
@@ -2341,12 +2379,13 @@ textarea:focus-visible {
   width: 100%;
   max-width: 460px;
   background: #ffffff;
-  border: 1px solid var(--border, #e6dfd1);
-  border-top: 4px solid var(--maroon-800, #800000);
+  border: 1px solid var(--line, #e6dfd1);
+  border-top: 4px solid var(--maroon-800, #7b1022);
   border-radius: 12px;
   padding: 24px 26px;
   box-shadow: 0 20px 50px rgba(0, 0, 0, 0.22);
 }
+.sl-confirm-dialog h2,
 .sl-confirm-dialog h3 {
   margin: 4px 0 10px;
   font-size: 1.25rem;
@@ -2356,7 +2395,7 @@ textarea:focus-visible {
   margin: 0 0 20px;
   font-size: 0.95rem;
   line-height: 1.55;
-  color: var(--ink-600, #4a4a52);
+  color: var(--ink-700, #4a4a52);
 }
 .sl-confirm-actions {
   display: flex;
@@ -2760,7 +2799,7 @@ textarea:focus-visible {
   border: 1px solid var(--line);
 }
 .reevaluate-reports-btn:hover {
-  background: var(--cream-100);
+  background: var(--cream);
   color: var(--ink-900);
 }
 .anomaly-dismissed-note {
@@ -2946,12 +2985,24 @@ body.drawer-locked {
   -webkit-backdrop-filter: blur(12px);
   border-top: 1px solid var(--line);
   box-shadow: 0 -6px 24px rgba(32, 16, 18, 0.08);
-  padding: 6px 8px calc(6px + env(safe-area-inset-bottom, 0px));
+  padding: 6px max(8px, env(safe-area-inset-right, 0px)) calc(6px + env(safe-area-inset-bottom, 0px)) max(8px, env(safe-area-inset-left, 0px));
   grid-template-columns: repeat(4, 1fr);
   gap: 4px;
 }
 .mobile-bottom-nav.admin-bottom-nav {
-  grid-template-columns: repeat(auto-fit, minmax(56px, 1fr));
+  display: none;
+  grid-template-columns: none;
+}
+@media (max-width: 768px) {
+  .mobile-bottom-nav.admin-bottom-nav {
+    display: flex;
+    justify-content: space-around;
+  }
+  .mobile-bottom-nav.admin-bottom-nav > a,
+  .mobile-bottom-nav.admin-bottom-nav > button {
+    flex: 1 1 0;
+    min-width: 0;
+  }
 }
 .mobile-bottom-nav a,
 .mobile-bottom-nav button {
@@ -3025,6 +3076,12 @@ body.drawer-locked {
     display: grid;
     overflow-x: visible;
   }
+  .admin-menu a {
+    min-width: 0;
+  }
+  .results-layout {
+    grid-template-columns: 1fr;
+  }
   .admin-content {
     padding: 0 20px 96px;
   }
@@ -3080,10 +3137,10 @@ body.drawer-locked {
     display: grid;
   }
   body.has-mobile-bottom-nav .app-shell {
-    padding-bottom: calc(64px + env(safe-area-inset-bottom, 0px));
+    padding-bottom: calc(76px + env(safe-area-inset-bottom, 0px));
   }
   body.has-admin-mobile-nav .admin-content {
-    padding-bottom: calc(92px + env(safe-area-inset-bottom, 0px));
+    padding-bottom: calc(96px + env(safe-area-inset-bottom, 0px));
   }
   .hero-inner {
     padding: 44px 0 48px;

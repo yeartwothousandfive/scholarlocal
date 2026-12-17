@@ -34,7 +34,10 @@ if ($action === 'create') {
     $program = trim((string) ($_POST['requested_program'] ?? ''));
     $reason = trim((string) ($_POST['reason'] ?? ''));
 
-    $allowedPrograms = array_merge(array_keys(ITECH_PROGRAMS), ['STAFF']);
+    $allowedPrograms = array_keys(ITECH_PROGRAMS);
+    if (($user['program'] ?? '') === 'STAFF' || is_admin($user)) {
+        $allowedPrograms[] = 'STAFF';
+    }
 
     if (
         mb_strlen($firstName) < 2 || mb_strlen($firstName) > 60
@@ -134,17 +137,20 @@ if ($action === 'review') {
     $targetUserId = (int) $req['user_id'];
 
     if ($decision === 'denied') {
-        $pdo->prepare(
-            'UPDATE profile_change_requests SET status = \'denied\', review_note = ?, reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP WHERE id = ?'
-        )->execute([$reviewNote !== '' ? $reviewNote : null, (int) $user['id'], $requestId]);
-
-        log_audit(
-            (int) $user['id'],
-            'PROFILE_CHANGE_DENIED',
-            'user',
-            $targetUserId,
-            sprintf('Denied profile correction request #%d%s', $requestId, $reviewNote !== '' ? ' | Note: ' . $reviewNote : '')
+        $upd = $pdo->prepare(
+            "UPDATE profile_change_requests SET status = 'denied', review_note = ?, reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'pending'"
         );
+        $upd->execute([$reviewNote !== '' ? $reviewNote : null, (int) $user['id'], $requestId]);
+
+        if ($upd->rowCount() > 0) {
+            log_audit(
+                (int) $user['id'],
+                'PROFILE_CHANGE_DENIED',
+                'user',
+                $targetUserId,
+                sprintf('Denied profile correction request #%d%s', $requestId, $reviewNote !== '' ? ' | Note: ' . $reviewNote : '')
+            );
+        }
         header('Location: ' . url('admin/index.php?section=users&notice=profile_req_denied'));
         exit;
     }
@@ -158,28 +164,35 @@ if ($action === 'review') {
     $newProgram = trim((string) $req['requested_program']);
 
     $allowedPrograms = array_merge(array_keys(ITECH_PROGRAMS), ['STAFF']);
-    if ($newFirst === '' || $newLast === '' || $newStudentId === '' || !in_array($newProgram, $allowedPrograms, true)) {
+    if (mb_strlen($newFirst) < 2 || mb_strlen($newLast) < 2 || mb_strlen($newStudentId) < 4 || !in_array($newProgram, $allowedPrograms, true)) {
         header('Location: ' . url('admin/index.php?section=users&notice=invalid'));
-        exit;
-    }
-
-    // Ensure student_id is not taken by someone else
-    $dupId = $pdo->prepare('SELECT id FROM users WHERE student_id = ? AND id != ? LIMIT 1');
-    $dupId->execute([$newStudentId, $targetUserId]);
-    if ($dupId->fetch()) {
-        header('Location: ' . url('admin/index.php?section=users&notice=profile_id_conflict'));
         exit;
     }
 
     $pdo->beginTransaction();
     try {
+        // Re-verify student_id uniqueness inside the transaction
+        $dupId = $pdo->prepare('SELECT id FROM users WHERE student_id = ? AND id != ? LIMIT 1');
+        $dupId->execute([$newStudentId, $targetUserId]);
+        if ($dupId->fetch()) {
+            $pdo->rollBack();
+            header('Location: ' . url('admin/index.php?section=users&notice=profile_id_conflict'));
+            exit;
+        }
+
+        $updReq = $pdo->prepare(
+            "UPDATE profile_change_requests SET status = 'approved', review_note = ?, reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'pending'"
+        );
+        $updReq->execute([$reviewNote !== '' ? $reviewNote : null, (int) $user['id'], $requestId]);
+        if ($updReq->rowCount() === 0) {
+            $pdo->rollBack();
+            header('Location: ' . url('admin/index.php?section=users&notice=invalid'));
+            exit;
+        }
+
         $pdo->prepare(
             'UPDATE users SET first_name = ?, middle_name = ?, last_name = ?, full_name = ?, student_id = ?, program = ? WHERE id = ?'
         )->execute([$newFirst, $newMiddle, $newLast, $newFull, $newStudentId, $newProgram, $targetUserId]);
-
-        $pdo->prepare(
-            'UPDATE profile_change_requests SET status = \'approved\', review_note = ?, reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP WHERE id = ?'
-        )->execute([$reviewNote !== '' ? $reviewNote : null, (int) $user['id'], $requestId]);
 
         $pdo->commit();
     } catch (Throwable $ex) {

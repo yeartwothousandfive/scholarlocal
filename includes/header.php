@@ -13,7 +13,7 @@ $user = current_user();
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <meta name="description" content="<?= e($pageDescription) ?>">
-    <meta name="theme-color" content="#800000">
+    <meta name="theme-color" content="#650d1b">
     <title><?= e($pageTitle) ?></title>
     <link rel="icon" type="image/svg+xml" href="<?= e(url('assets/images/favicon.svg')) ?>">
     <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -29,7 +29,7 @@ $user = current_user();
         <div class="topline"></div>
         <div class="nav-shell">
             <a class="brand" href="<?= e(url('index.php')) ?>" aria-label="ScholarLocal home">
-                <img class="seal" src="<?= e(url('assets/images/scholarlocal-logo.png')) ?>" alt="ScholarLocal research repository logo" width="48" height="48">
+                <img class="seal" src="<?= e(url('assets/images/scholarlocal-logo.png')) ?>" alt="" width="40" height="40">
                 <span class="brand-copy">
                     <strong>ScholarLocal</strong>
                     <small>PUP Institute of Technology</small>

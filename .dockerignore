@@ -1,5 +1,8 @@
 .git
 .gitignore
+.env
+.env.*
+config/mail.local.php
 database/*.sqlite
 database/*.sqlite-*
 algo/__pycache__

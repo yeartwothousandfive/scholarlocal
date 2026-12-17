@@ -6,12 +6,15 @@ require_once __DIR__ . '/includes/auth.php';
 scholarlocal_send_no_cache_headers();
 
 $user = current_user();
+$isPost = ($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST';
+$token = (string) ($isPost ? ($_POST['csrf_token'] ?? '') : ($_GET['token'] ?? ''));
+
+if (!verify_csrf($token)) {
+    header('Location: ' . url('index.php'));
+    exit;
+}
+
 if ($user) {
-    $token = (string) ($_POST['csrf_token'] ?? $_GET['token'] ?? '');
-    if (!verify_csrf($token)) {
-        header('Location: ' . url('index.php'));
-        exit;
-    }
     log_audit((int) $user['id'], 'USER_LOGOUT', 'user', (int) $user['id'], 'Signed out');
 }
 

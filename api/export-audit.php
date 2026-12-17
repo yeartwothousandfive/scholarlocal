@@ -8,11 +8,14 @@ declare(strict_types=1);
  */
 
 require_once dirname(__DIR__) . '/includes/auth.php';
+require_once dirname(__DIR__) . '/includes/rate_limit.php';
 require_once dirname(__DIR__) . '/includes/xlsx_exporter.php';
 
 scholarlocal_send_no_cache_headers();
 
 $admin = require_admin();
+enforce_rate_limit('export_audit', 10, 300, $admin, false);
+$isSuper = is_super_admin($admin);
 $pdo = get_db();
 
 $filterUserId = (int) ($_GET['user_id'] ?? 0);
@@ -20,9 +23,20 @@ $filterAction = trim((string) ($_GET['action'] ?? ''));
 $dateFrom = trim((string) ($_GET['date_from'] ?? ''));
 $dateTo = trim((string) ($_GET['date_to'] ?? ''));
 
+// Per-user audit log exports are strictly Super Admin only (RA 10173 RBAC)
+if ($filterUserId > 0 && !$isSuper) {
+    http_response_code(403);
+    exit('Super Administrator access required to export individual user activity logs.');
+}
+
 $where = [];
 $params = [];
 $scopeParts = [];
+
+if (!$isSuper) {
+    $where[] = "a.target_type IN ('study', 'download_request')";
+    $scopeParts[] = 'Repository & Download Events (Librarian Scope)';
+}
 
 if ($filterUserId > 0) {
     $where[] = "(a.user_id = ? OR (a.target_type = 'user' AND a.target_id = ?))";
@@ -40,16 +54,27 @@ if ($filterAction !== '') {
     $scopeParts[] = 'Action: ' . $filterAction;
 }
 
+$manilaTz = new DateTimeZone('Asia/Manila');
+$utcTz = new DateTimeZone('UTC');
+
 if ($dateFrom !== '' && preg_match('/^\d{4}-\d{2}-\d{2}$/', $dateFrom)) {
-    $where[] = 'a.created_at >= ?';
-    $params[] = $dateFrom . ' 00:00:00';
-    $scopeParts[] = 'From: ' . $dateFrom;
+    try {
+        $fromUtc = (new DateTimeImmutable($dateFrom . ' 00:00:00', $manilaTz))->setTimezone($utcTz)->format('Y-m-d H:i:s');
+        $where[] = 'a.created_at >= ?';
+        $params[] = $fromUtc;
+        $scopeParts[] = 'From: ' . $dateFrom;
+    } catch (Throwable $ignore) {
+    }
 }
 
 if ($dateTo !== '' && preg_match('/^\d{4}-\d{2}-\d{2}$/', $dateTo)) {
-    $where[] = 'a.created_at <= ?';
-    $params[] = $dateTo . ' 23:59:59';
-    $scopeParts[] = 'To: ' . $dateTo;
+    try {
+        $toUtc = (new DateTimeImmutable($dateTo . ' 23:59:59', $manilaTz))->setTimezone($utcTz)->format('Y-m-d H:i:s');
+        $where[] = 'a.created_at <= ?';
+        $params[] = $toUtc;
+        $scopeParts[] = 'To: ' . $dateTo;
+    } catch (Throwable $ignore) {
+    }
 }
 
 $sql = 'SELECT a.id, a.created_at, a.user_id, u.full_name, u.email, u.role, a.action, a.target_type, a.target_id, a.details, a.ip_address, a.location, a.device_info
@@ -64,20 +89,22 @@ $stmt = $pdo->prepare($sql);
 $stmt->execute($params);
 $logs = $stmt->fetchAll();
 
-// Enrich any unresolved public IPs (capped so export stays fast)
-scholarlocal_enrich_log_locations($pdo, $logs, 12);
+// Enrich up to 4 unresolved public IPs in-memory (no DB write on GET)
+if ($isSuper) {
+    scholarlocal_enrich_log_locations($pdo, $logs, 4);
+}
 
 $rows = [];
 $actionCounts = [];
 $uniqueActors = [];
 
 foreach ($logs as $log) {
-    $ts = strtotime((string) ($log['created_at'] ?? ''));
-    $formattedDate = $ts ? date('Y-m-d h:i:s A', $ts) : (string) ($log['created_at'] ?? '');
+    $formattedDate = scholarlocal_format_manila((string) ($log['created_at'] ?? ''), 'Y-m-d h:i:s A');
     $actor = !empty($log['full_name'])
         ? (string) $log['full_name']
         : (!empty($log['user_id']) ? 'User #' . (int) $log['user_id'] : 'System / Deleted User');
-    $email = (string) ($log['email'] ?? '—');
+    $rawEmail = (string) ($log['email'] ?? '—');
+    $email = $isSuper ? $rawEmail : ($rawEmail !== '—' ? mask_email($rawEmail) : '—');
     $role = !empty($log['role']) ? role_label((string) $log['role']) : 'System';
     $action = (string) ($log['action'] ?? '');
     $target = trim((string) ($log['target_type'] ?? ''));
@@ -87,9 +114,13 @@ foreach ($logs as $log) {
         $target = '—';
     }
     $details = trim((string) ($log['details'] ?? '')) !== '' ? (string) $log['details'] : '—';
-    $ip = (string) ($log['ip_address'] ?? '');
-    $location = trim((string) ($log['location'] ?? '')) !== '' ? (string) $log['location'] : 'Unknown';
-    $device = trim((string) ($log['device_info'] ?? '')) !== '' ? (string) $log['device_info'] : 'Unknown Device';
+    $ip = $isSuper ? (string) ($log['ip_address'] ?? '') : 'Restricted';
+    $location = $isSuper
+        ? (trim((string) ($log['location'] ?? '')) !== '' ? (string) $log['location'] : 'Unknown')
+        : 'Restricted';
+    $device = $isSuper
+        ? (trim((string) ($log['device_info'] ?? '')) !== '' ? (string) $log['device_info'] : 'Unknown Device')
+        : 'Restricted';
 
     $rows[] = [
         (int) $log['id'],

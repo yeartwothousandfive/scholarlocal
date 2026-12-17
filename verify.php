@@ -26,6 +26,7 @@ function finish_verified_login(array $account): void
 {
     $next = safe_redirect_path((string) ($_SESSION['verify_next'] ?? ''), 'index.php');
     session_regenerate_id(true);
+    rotate_csrf_token();
     unset($_SESSION['pending_verify_user'], $_SESSION['verify_flash'], $_SESSION['verify_next']);
     $_SESSION['user_id'] = (int) $account['id'];
     $_SESSION['user_role'] = $account['role'];
@@ -46,7 +47,10 @@ if ((string) ($account['account_status'] ?? '') === 'suspended') {
     exit;
 }
 if ((int) ($account['email_verified'] ?? 0) === 1 && $account['account_status'] === 'active') {
-    finish_verified_login($account);
+    // Never auto-login an unverified session; redirect to normal credential sign-in
+    unset($_SESSION['pending_verify_user'], $_SESSION['verify_flash'], $_SESSION['verify_next']);
+    header('Location: ' . url('login.php?notice=already_verified'));
+    exit;
 }
 
 $maskedEmail = mask_email((string) $account['email']);
@@ -66,6 +70,7 @@ if ($flash === 'sent') {
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     enforce_rate_limit('auth_verify', 20, 300, null, false);
+    enforce_rate_limit('auth_verify_user', 15, 300, null, false, 'u' . $pendingId);
     if (!verify_csrf($_POST['csrf_token'] ?? '')) {
         $message = 'Session expired. Please refresh and try again.';
         $hasError = true;
@@ -134,7 +139,7 @@ $triesLeft = max(0, VERIFY_MAX_ATTEMPTS - (int) ($account['verify_attempts'] ?? 
     </div>
     <section class="auth-card">
         <a class="auth-brand" href="<?= e(url('index.php')) ?>">
-            <img class="seal" src="<?= e(url('assets/images/scholarlocal-logo.png')) ?>" alt="ScholarLocal logo" width="48" height="48">
+            <img class="seal" src="<?= e(url('assets/images/scholarlocal-logo.png')) ?>" alt="" width="40" height="40">
             <span>
                 <strong>ScholarLocal</strong>
                 <small>PUP Research Repository</small>
@@ -155,27 +160,26 @@ $triesLeft = max(0, VERIFY_MAX_ATTEMPTS - (int) ($account['verify_attempts'] ?? 
             <span class="otp-label" id="otp-label">Verification code</span>
             <div class="otp<?= $hasError ? ' error' : '' ?>" id="otp" role="group" aria-labelledby="otp-label">
                 <?php for ($i = 1; $i <= 6; $i++): ?>
-                    <input inputmode="numeric" maxlength="1" aria-label="Digit <?= $i ?>"
-                        <?= $i === 1 ? 'autocomplete="one-time-code" autofocus' : '' ?>>
+                    <input inputmode="numeric" <?= $i === 1 ? 'maxlength="6" autocomplete="one-time-code" autofocus' : 'maxlength="1"' ?> aria-label="Digit <?= $i ?>">
                 <?php endfor; ?>
             </div>
 
             <div class="otp-meta">
-                <span id="expiry" data-seconds="<?= $expiresIn ?>" aria-live="polite"></span>
+                <span id="expiry" data-seconds="<?= $expiresIn ?>"></span>
                 <span><?= $triesLeft ?> attempt<?= $triesLeft === 1 ? '' : 's' ?> left</span>
             </div>
 
             <?php if ($message !== ''): ?>
-                <p class="form-message <?= e($messageType) ?>" role="alert" aria-live="polite"><?= e($message) ?></p>
+                <p class="form-message <?= e($messageType) ?>" role="<?= $messageType === 'error' ? 'alert' : 'status' ?>"><?= e($message) ?></p>
             <?php endif; ?>
 
-            <button class="auth-submit" id="verify-btn" type="submit" disabled>Verify and continue</button>
+            <button class="auth-submit" id="verify-btn" type="submit">Verify and continue</button>
         </form>
 
         <form method="post" action="<?= e(url('verify.php')) ?>" class="auth-links">
             <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
             <input type="hidden" name="action" value="resend">
-            <button type="submit" id="resend" data-seconds="<?= $resendIn ?>" disabled>Resend code</button>
+            <button type="submit" id="resend" data-seconds="<?= $resendIn ?>">Resend code</button>
             <span>&middot;</span>
             <a href="<?= e(url('login.php')) ?>">Back to sign in</a>
         </form>

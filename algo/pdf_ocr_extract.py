@@ -24,8 +24,18 @@ import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 
-MAX_TEXT_CHARS = max(100000, int(os.environ.get("SCHOLARLOCAL_MAX_TEXT_CHARS", "2000000") or "2000000"))
-OCR_MAX_PAGES = max(10, int(os.environ.get("SCHOLARLOCAL_OCR_MAX_PAGES", "60") or "60"))
+def _env_int(name: str, default: int, minimum: int) -> int:
+    try:
+        raw = os.environ.get(name, "")
+        val = int(raw) if raw.strip() else default
+    except (ValueError, TypeError):
+        val = default
+    return max(minimum, val)
+
+
+MAX_TEXT_CHARS = _env_int("SCHOLARLOCAL_MAX_TEXT_CHARS", 2000000, 100000)
+OCR_MAX_PAGES = _env_int("SCHOLARLOCAL_OCR_MAX_PAGES", 60, 10)
+DIGITAL_MAX_FALLBACK_PAGES = _env_int("SCHOLARLOCAL_DIGITAL_MAX_PAGES", 300, 20)
 
 PROGRAM_KEYWORDS: List[Tuple[str, List[str]]] = [
     ("DCvET", ["civil engineering technology", "dcvet"]),
@@ -80,7 +90,7 @@ def extract_digital_text(pdf_path: str, max_pages: Optional[int] = None) -> Tupl
             cmd = [pdftotext_bin, "-enc", "UTF-8"]
             if max_pages is not None:
                 cmd.extend(["-l", str(max_pages)])
-            cmd.extend([pdf_path, "-"])
+            cmd.extend(["--", pdf_path, "-"])
             proc = subprocess.run(
                 cmd,
                 capture_output=True,
@@ -102,7 +112,8 @@ def extract_digital_text(pdf_path: str, max_pages: Optional[int] = None) -> Tupl
 
         pages = []
         reader = PdfReader(pdf_path)
-        selected_pages = reader.pages if max_pages is None else reader.pages[:max_pages]
+        page_limit = DIGITAL_MAX_FALLBACK_PAGES if max_pages is None else max_pages
+        selected_pages = reader.pages[:page_limit]
         for page in selected_pages:
             txt = page.extract_text() or ""
             pages.append(_clean_whitespace(txt))
@@ -118,7 +129,8 @@ def extract_digital_text(pdf_path: str, max_pages: Optional[int] = None) -> Tupl
 
         pages = []
         with pdfplumber.open(pdf_path) as pdf:
-            selected_pages = pdf.pages if max_pages is None else pdf.pages[:max_pages]
+            page_limit = DIGITAL_MAX_FALLBACK_PAGES if max_pages is None else max_pages
+            selected_pages = pdf.pages[:page_limit]
             for page in selected_pages:
                 txt = page.extract_text() or ""
                 pages.append(_clean_whitespace(txt))
@@ -149,46 +161,86 @@ def _preprocess_pil_for_ocr(pil_img: Any) -> Any:
 def _ocr_single_image(img: Any) -> str:
     import pytesseract  # type: ignore
 
+    # Clamp oversized pages (e.g. CAD blueprints) to protect Render RAM
+    max_dim = 2400
+    w, h = img.size
+    if max(w, h) > max_dim:
+        scale = max_dim / float(max(w, h))
+        img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))))
+
     processed = _preprocess_pil_for_ocr(img)
-    txt = pytesseract.image_to_string(processed, lang="eng", config="--psm 6")
-    return txt.strip() if txt else ""
+    try:
+        txt = pytesseract.image_to_string(processed, lang="eng", config="--psm 6", timeout=30)
+        return txt.strip() if txt else ""
+    except RuntimeError:
+        return ""
+    finally:
+        try:
+            processed.close()
+        except Exception:
+            pass
 
 
 def extract_ocr_text(pdf_path: str, max_pages: int = OCR_MAX_PAGES) -> Tuple[str, List[str]]:
-    """Render PDF pages to images and run parallel Tesseract OCR."""
+    """Render PDF pages in bounded batches and run Tesseract OCR with low memory overhead."""
     pages_text: List[str] = []
 
     try:
         import pytesseract  # type: ignore  # noqa: F401
 
-        images = []
         try:
             import pypdfium2 as pdfium  # type: ignore
 
             pdf = pdfium.PdfDocument(pdf_path)
-            n = min(len(pdf), max_pages)
-            for i in range(n):
-                page = pdf[i]
-                bitmap = page.render(scale=1.6)
-                images.append(bitmap.to_pil())
+            try:
+                n = min(len(pdf), max_pages)
+                workers = min(2, max(1, (os.cpu_count() or 1)))
+                batch_size = max(2, workers * 2)
+                for start in range(0, n, batch_size):
+                    batch_imgs = []
+                    for i in range(start, min(n, start + batch_size)):
+                        page = pdf[i]
+                        try:
+                            bitmap = page.render(scale=1.5)
+                            try:
+                                batch_imgs.append(bitmap.to_pil())
+                            finally:
+                                bitmap.close()
+                        finally:
+                            page.close()
+                    if workers > 1 and len(batch_imgs) > 1:
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+                            results = list(ex.map(_ocr_single_image, batch_imgs))
+                        pages_text.extend(r for r in results if r)
+                    else:
+                        for img in batch_imgs:
+                            txt = _ocr_single_image(img)
+                            if txt:
+                                pages_text.append(txt)
+                    for img in batch_imgs:
+                        try:
+                            img.close()
+                        except Exception:
+                            pass
+            finally:
+                pdf.close()
         except Exception:
             from pdf2image import convert_from_path  # type: ignore
 
-            images = convert_from_path(pdf_path, dpi=160, first_page=1, last_page=max_pages)
-
-        if not images:
-            return "", []
-
-        workers = min(4, max(1, (os.cpu_count() or 2)), len(images))
-        if workers > 1 and len(images) > 1:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-                results = list(ex.map(_ocr_single_image, images))
-            pages_text = [r for r in results if r]
-        else:
-            for img in images:
-                txt = _ocr_single_image(img)
-                if txt:
-                    pages_text.append(txt)
+            for page_num in range(1, max_pages + 1):
+                imgs = convert_from_path(pdf_path, dpi=150, first_page=page_num, last_page=page_num)
+                if not imgs:
+                    break
+                for img in imgs:
+                    try:
+                        txt = _ocr_single_image(img)
+                        if txt:
+                            pages_text.append(txt)
+                    finally:
+                        try:
+                            img.close()
+                        except Exception:
+                            pass
 
         joined = _clean_whitespace("\n\n".join(pages_text))
         return joined, pages_text
@@ -321,7 +373,7 @@ def _extract_authors(lines: List[str], head_text: str) -> List[str]:
 
     # Strategy 2: Multi-line block after "Presented by" / "Submitted by" / "Researchers" / "Proponents" / "By"
     by_patterns = [
-        r"(?:Presented\s+by|Submitted\s+by|Prepared\s+by|Researchers?|Proponents?|Authors?|By)\s*:?\s*\n+(.+?)(?=\n\s*\n|\n\s*(?:Diploma|Bachelor|Master|Polytechnic|Institute|Department|College|In\s+Partial|Adviser|Advisor|Thesis\s+Adviser|Faculty|October|November|December|January|February|March|April|May|June|July|August|September|20\d{2}|19\d{2}|ABSTRACT|CHAPTER)\b|$)",
+        r"(?:^|\n)[ \t]*(?:Presented\s+by|Submitted\s+by|Prepared\s+by|Researchers?|Proponents?|Authors?|By)\s*:?[ \t]*\n+(.+?)(?=\n\s*\n|\n\s*(?:Diploma|Bachelor|Master|Polytechnic|Institute|Department|College|In\s+Partial|Adviser|Advisor|Thesis\s+Adviser|Faculty|October|November|December|January|February|March|April|May|June|July|August|September|20\d{2}|19\d{2}|ABSTRACT|CHAPTER)\b|$)",
     ]
     for pat in by_patterns:
         m = re.search(pat, head_text, re.I | re.S)
@@ -632,7 +684,9 @@ def parse_academic_metadata(full_text: str, pages: Optional[List[str]] = None) -
             if m:
                 prog_val = m.group(1).strip()
                 for code, aliases in PROGRAM_KEYWORDS:
-                    if re.search(rf"\b{code}\b", prog_val, re.I) or any(a in prog_val.lower() for a in aliases):
+                    if re.search(rf"\b{re.escape(code)}\b", prog_val, re.I) or any(
+                        re.search(rf"\b{re.escape(a)}\b", prog_val, re.I) for a in aliases
+                    ):
                         program = code
                         break
         if year is None:
@@ -676,7 +730,9 @@ def parse_academic_metadata(full_text: str, pages: Optional[List[str]] = None) -
     if not program:
         early = text[:7000].lower()
         for code, aliases in PROGRAM_KEYWORDS:
-            if re.search(rf"\b{code.lower()}\b", early) or any(a in early for a in aliases):
+            if re.search(rf"\b{re.escape(code.lower())}\b", early) or any(
+                re.search(rf"\b{re.escape(a)}\b", early) for a in aliases
+            ):
                 program = code
                 break
 
@@ -755,15 +811,16 @@ def process_pdf(pdf_path: str) -> Dict[str, Any]:
         "missing_fields": ["title", "authors", "abstract", "program", "year"],
     }
 
+    truncated_text = final_text[:MAX_TEXT_CHARS]
     return {
         "ok": True,
         "extraction_method": extraction_method,
         "ocr_used": ocr_used,
         "page_count": len(pages),
-        "char_count": len(final_text),
+        "char_count": len(truncated_text),
         "needs_manual_fallback": len(metadata["missing_fields"]) > 0 or extraction_method == "none",
         "metadata": metadata,
-        "text": final_text[:MAX_TEXT_CHARS],
+        "text": truncated_text,
     }
 
 

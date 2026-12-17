@@ -26,7 +26,7 @@ function get_all_settings(bool $refresh = false): array
             $cache[(string) $row['setting_key']] = (string) $row['setting_value'];
         }
     } catch (Throwable $ex) {
-        // Fallback to defaults if table is unavailable during setup
+        error_log('[ScholarLocal Settings] ' . $ex->getMessage());
     }
     return $cache;
 }
@@ -45,6 +45,9 @@ function is_setting_enabled(string $key, bool $default = true): bool
 
 function set_setting(string $key, string $value): bool
 {
+    if ($key === 'schema_version') {
+        return false;
+    }
     $allowedValues = ['enabled', 'disabled'];
     if (!in_array($value, $allowedValues, true)) {
         return false;
