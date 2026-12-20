@@ -23,7 +23,7 @@ ErrorDocument 404 /404.php
 # Protect sensitive directories, dotfiles, and build/dependency manifests
 <IfModule mod_rewrite.c>
     RewriteEngine On
-    RewriteRule ^(config|database|includes|uploads|algo|vendor|scripts|docker)/ - [F,L,NC]
+    RewriteRule ^(config|database|includes|uploads|algo|vendor|scripts|docker|tests)/ - [F,L,NC]
     RewriteRule (^|/)\. - [F,L]
     RewriteRule ^(composer\.(json|lock)|Dockerfile|README\.md)$ - [F,L,NC]
 </IfModule>
