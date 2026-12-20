@@ -142,7 +142,9 @@ jobs:
           data = json.load(sys.stdin)
           assert data.get("ok") is True, f"Extraction failed: {data}"
           assert data.get("char_count", 0) > 40, f"Expected extracted text, got {data}"
-          print(f"Extracted {data[\"char_count\"]} chars via {data[\"extraction_method\"]}.")
+          chars = data["char_count"]
+          method = data["extraction_method"]
+          print(f"Extracted {chars} chars via {method}.")
           '
 
       - name: Write Python Summary
