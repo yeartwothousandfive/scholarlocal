@@ -53,7 +53,13 @@ define('DB_PASS', getenv('SCHOLARLOCAL_DB_PASS') ?: '');
 define('DB_CHARSET', 'utf8mb4');
 
 // SQLite path (used when DB_DRIVER === 'sqlite')
-define('SQLITE_PATH', dirname(__DIR__) . '/database/scholarlocal.sqlite');
+$envSqlitePath = getenv('SCHOLARLOCAL_SQLITE_PATH');
+define(
+    'SQLITE_PATH',
+    ($envSqlitePath !== false && trim($envSqlitePath) !== '')
+        ? trim($envSqlitePath)
+        : (dirname(__DIR__) . '/database/scholarlocal.sqlite')
+);
 
 // Storage & full-document PDF extraction limits
 define('UPLOAD_DIR', dirname(__DIR__) . '/uploads/studies');

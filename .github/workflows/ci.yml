@@ -1,0 +1,333 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  lint:
+    name: Lint & Guardrails
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup PHP 8.2
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          coverage: none
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Lint PHP syntax
+        run: |
+          count=0
+          while IFS= read -r -d '' file; do
+            php -l "$file" > /dev/null
+            count=$((count + 1))
+          done < <(find . -name '*.php' -not -path './vendor/*' -print0)
+          echo "Verified PHP syntax across ${count} files."
+
+      - name: Lint Python syntax
+        run: python3 -m py_compile algo/*.py tests/*.py
+
+      - name: Lint JavaScript syntax
+        run: node --check assets/js/app.js
+
+      - name: Lint shell scripts
+        run: bash -n docker/start.sh
+
+      - name: Validate Composer manifests & autoloader
+        run: |
+          php -r '
+            json_decode(file_get_contents("composer.json"), true, 512, JSON_THROW_ON_ERROR);
+            json_decode(file_get_contents("composer.lock"), true, 512, JSON_THROW_ON_ERROR);
+            require "vendor/autoload.php";
+            if (!class_exists(PHPMailer\PHPMailer\PHPMailer::class)) {
+              fwrite(STDERR, "PHPMailer autoload failed.\n");
+              exit(1);
+            }
+          '
+
+      - name: Check deployment & security guardrails
+        run: |
+          # Ensure uploads/studies/*.pdf are never excluded from Docker builds (Render ephemeral disk)
+          if grep -Eq '(^|/)(uploads|\*\.pdf)' .dockerignore; then
+            echo "::error::.dockerignore must not exclude uploads/ or *.pdf (required for Render ephemeral disk)."
+            exit 1
+          fi
+
+          # Ensure no local SQLite or .env files are tracked in git
+          tracked_secrets=$(git ls-files '*.sqlite' '*.sqlite-*' '.env' '.env.*' 'config/mail.local.php')
+          if [ -n "$tracked_secrets" ]; then
+            echo "::error::Tracked local/secret files found: $tracked_secrets"
+            exit 1
+          fi
+
+          # Ensure sensitive directories including tests/ are blocked in .htaccess
+          grep -q 'tests' .htaccess
+
+      - name: Write Lint Summary
+        if: always()
+        run: |
+          {
+            echo "### Lint & Guardrails"
+            echo ""
+            echo "- PHP syntax lint (PHP 8.2), Python \`py_compile\`, JS \`node --check\`, Shell \`bash -n\`"
+            echo "- Composer JSON & PHPMailer autoload verified"
+            echo "- Render/TiDB guardrails & \`.htaccess\` protection verified"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  php-tests:
+    name: PHP Tests & HTTP Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Poppler PDF tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils
+
+      - name: Setup PHP 8.2
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: pdo_sqlite, pdo_mysql, mbstring, zip, curl, dom, xml
+          coverage: none
+
+      - name: Run PHP unit, integration, and HTTP smoke tests
+        run: php tests/run.php
+
+  python-tests:
+    name: Python Algorithm & PDF Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Poppler PDF tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Run Python unit tests
+        run: python3 -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Smoke test PDF extraction CLI on bundled study PDF
+        run: |
+          python3 algo/pdf_ocr_extract.py uploads/studies/study-01-scholarlocal-tfidf.pdf | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          assert data.get("ok") is True, f"Extraction failed: {data}"
+          assert data.get("char_count", 0) > 40, f"Expected extracted text, got {data}"
+          chars = data["char_count"]
+          method = data["extraction_method"]
+          print(f"Extracted {chars} chars via {method}.")
+          '
+
+      - name: Write Python Summary
+        if: always()
+        run: |
+          {
+            echo "### Python Algorithm & PDF Tests"
+            echo ""
+            echo "- \`algo/TF-IDF.py\` & \`algo/pdf_ocr_extract.py\` unit tests + bundled PDF extraction smoke test completed."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  mysql-integration:
+    name: MySQL Integration
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: scholarlocal_db
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -u root -proot"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    env:
+      SCHOLARLOCAL_DB_DRIVER: mysql
+      SCHOLARLOCAL_DB_HOST: 127.0.0.1
+      SCHOLARLOCAL_DB_PORT: '3306'
+      SCHOLARLOCAL_DB_NAME: scholarlocal_db
+      SCHOLARLOCAL_DB_USER: root
+      SCHOLARLOCAL_DB_PASS: root
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup PHP 8.2
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: pdo_mysql, mbstring, curl
+          coverage: none
+
+      - name: Load MySQL schema and seed data
+        run: mysql --protocol=TCP -h 127.0.0.1 -P 3306 -u root -proot < database/schema.mysql.sql
+
+      - name: Run MySQL integration test suite
+        run: php tests/test_mysql_schema.php
+
+      - name: Smoke test live HTTP endpoints against MySQL
+        run: |
+          php -S 127.0.0.1:18081 -t . >/tmp/php-mysql.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+
+          for i in $(seq 1 25); do
+            if curl -fsS http://127.0.0.1:18081/api/health.php >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.2
+          done
+
+          health=$(curl -fsS http://127.0.0.1:18081/api/health.php)
+          echo "Health response: $health"
+          echo "$health" | grep -q '"ok":true'
+
+          search=$(curl -fsS "http://127.0.0.1:18081/api/search.php?q=microgrid")
+          echo "Search response: $search"
+          echo "$search" | grep -q '"ok":true'
+          echo "$search" | grep -qi 'microgrid'
+
+  docker-smoke:
+    name: Docker Build & Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build production Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: scholarlocal:ci
+          cache-from: type=gha
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max' || '' }}
+
+      - name: Start container and verify health, assets, and Apache rules
+        run: |
+          docker run -d --name scholarlocal-ci \
+            -e PORT=8080 \
+            -e SCHOLARLOCAL_DB_DRIVER=sqlite \
+            -p 18080:8080 \
+            scholarlocal:ci
+
+          ready=0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/api/health.php >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            docker logs scholarlocal-ci
+            exit 1
+          fi
+
+          # 1. Verify /api/health.php returns HTTP 200 and ok=true
+          health=$(curl -fsS http://127.0.0.1:18080/api/health.php)
+          echo "Container health: $health"
+          echo "$health" | grep -q '"ok":true'
+
+          # 2. Verify homepage renders HTTP 200
+          home_code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/index.php)
+          test "$home_code" -eq 200
+
+          # 3. Verify .htaccess blocks direct access to sensitive config files
+          cfg_code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/config/config.php)
+          test "$cfg_code" -eq 403
+
+          # 4. Verify bundled study PDFs are baked into the Docker image
+          pdf_count=$(docker exec scholarlocal-ci sh -c 'ls -1 /var/www/html/uploads/studies/*.pdf | wc -l')
+          echo "Bundled PDFs in image: $pdf_count"
+          test "$pdf_count" -ge 7
+
+      - name: Stop and remove test container
+        if: always()
+        run: docker rm -f scholarlocal-ci 2>/dev/null || true
+
+      - name: Write Docker Summary
+        if: always()
+        run: |
+          {
+            echo "### Docker Build & Smoke"
+            echo ""
+            echo "- Built \`Dockerfile\` image, verified \`/api/health.php\` (HTTP 200), \`/index.php\` (HTTP 200), \`.htaccess\` 403 blocking, and bundled study PDFs."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  ci-status:
+    name: All Checks Passed
+    runs-on: ubuntu-latest
+    needs: [lint, php-tests, python-tests, mysql-integration, docker-smoke]
+    if: always()
+    steps:
+      - name: Summarize CI status
+        env:
+          RES_LINT: ${{ needs.lint.result }}
+          RES_PHP: ${{ needs.php-tests.result }}
+          RES_PY: ${{ needs.python-tests.result }}
+          RES_MYSQL: ${{ needs.mysql-integration.result }}
+          RES_DOCKER: ${{ needs.docker-smoke.result }}
+        run: |
+          icon() {
+            case "$1" in
+              success) echo "✅ Passed" ;;
+              skipped) echo "⏭️ Skipped" ;;
+              *) echo "❌ $1" ;;
+            esac
+          }
+
+          {
+            echo "## ScholarLocal CI Summary"
+            echo ""
+            echo "| Check | Result |"
+            echo "| :--- | :---: |"
+            echo "| Lint & Guardrails | $(icon "$RES_LINT") |"
+            echo "| PHP Tests & HTTP Smoke | $(icon "$RES_PHP") |"
+            echo "| Python Algorithm & PDF Tests | $(icon "$RES_PY") |"
+            echo "| MySQL Integration | $(icon "$RES_MYSQL") |"
+            echo "| Docker Build & Smoke | $(icon "$RES_DOCKER") |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for res in "$RES_LINT" "$RES_PHP" "$RES_PY" "$RES_MYSQL" "$RES_DOCKER"; do
+            if [ "$res" != "success" ]; then
+              echo "One or more CI jobs failed."
+              exit 1
+            fi
+          done
+          echo "All CI checks passed."

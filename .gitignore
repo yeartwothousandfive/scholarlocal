@@ -14,3 +14,7 @@ database/*.sqlite-wal
 
 /config/mail.local.php
 
+# Python bytecode
+__pycache__/
+*.pyc
+
